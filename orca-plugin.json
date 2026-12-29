@@ -3,7 +3,7 @@
   "id": "pirten-dashboard",
   "name": "Pirten 看板",
   "version": "0.1.0",
-  "description": "在 Orca 侧栏查看本机 Pirten 质量看板的只读快照。",
+  "description": "在 Orca 侧栏查看 Pirten 质量看板，支持启动本机服务或连接已有服务。",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -20,5 +20,9 @@
         "ui": "components"
       }
     ]
-  }
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" }
+  ]
 }
