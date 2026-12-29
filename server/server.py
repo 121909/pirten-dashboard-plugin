@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
-HOST = "127.0.0.1" if WORKER_KEY else os.environ.get("DASH_HOST", "127.0.0.1")
+HOST = (os.environ.get("DASH_HOST") or "127.0.0.1") if WORKER_KEY else os.environ.get("DASH_HOST", "127.0.0.1")
 PORT = int(os.environ.get("DASH_PORT", "8765"))
 BASE = Path(__file__).resolve().parent
 CRED_FILE = BASE / "credentials.json"

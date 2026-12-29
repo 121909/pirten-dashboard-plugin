@@ -1,5 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { ADDRESS_KEY, DEFAULT_ADDRESS, parseAddress } from './address'
+import {
+  ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost
+} from './address'
 import { openCredentials } from './credentials'
 import { object, toSnapshot } from './dashboard'
 import { startLocalServer, type LocalServer } from './local-server'
@@ -47,6 +49,14 @@ async function requestService(
   return { ok: false, error: 'http', status: response.status }
 }
 
+function serviceOrigin(address: Address, bindHost: string): string {
+  if (!address.localPort) return address.origin
+  const host = bindHost === '0.0.0.0' || bindHost === '127.0.0.1' ? '127.0.0.1' : bindHost
+  const origin = new URL(address.origin)
+  origin.hostname = host
+  return origin.origin
+}
+
 let shutdown: (() => Promise<void>) | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -62,32 +72,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     return result
   }
 
-  async function getAddress(): Promise<Address> {
-    const saved = await orca.storage.get(ADDRESS_KEY)
-    return parseAddress(saved) ?? parseAddress(DEFAULT_ADDRESS)!
+  async function getConfig(): Promise<{ address: Address; bindHost: string; origin: string }> {
+    const [savedAddress, savedBindHost] = await Promise.all([
+      orca.storage.get(ADDRESS_KEY), orca.storage.get(BIND_HOST_KEY)
+    ])
+    const address = parseAddress(savedAddress) ?? parseAddress(DEFAULT_ADDRESS)!
+    const bindHost = parseBindHost(savedBindHost) ?? DEFAULT_BIND_HOST
+    return { address, bindHost, origin: serviceOrigin(address, bindHost) }
   }
 
-  async function changeServer(address: Address): Promise<void> {
-    if (owned && (owned.origin !== address.origin || !owned.running())) {
+  async function changeServer(origin: string, bindHost: string): Promise<void> {
+    if (owned && (owned.origin !== origin || owned.bindHost !== bindHost || !owned.running())) {
       await owned.stop()
       owned = undefined
     }
   }
 
   async function connect(address: Address): Promise<ServiceReply> {
-    await changeServer(address)
-    const reply = await requestService(address.origin, lifetime.signal, owned)
+    const bindHost = parseBindHost(await orca.storage.get(BIND_HOST_KEY)) ?? DEFAULT_BIND_HOST
+    const origin = serviceOrigin(address, bindHost)
+    await changeServer(origin, bindHost)
+    const reply = await requestService(origin, lifetime.signal, owned)
     if (reply.ok || reply.error !== 'unavailable' || owned || !address.localPort || lifetime.signal.aborted) return reply
 
     credentials ??= await openCredentials(orca)
-    owned = await startLocalServer(address.origin, address.localPort, credentials.value, lifetime.signal)
+    owned = await startLocalServer(origin, address.localPort, credentials.value, lifetime.signal, bindHost)
     if (!owned) return reply
-    return requestService(address.origin, lifetime.signal, owned)
+    return requestService(origin, lifetime.signal, owned)
   }
 
   async function readDashboard(): Promise<DashboardReply> {
     try {
-      const reply = await connect(await getAddress())
+      const reply = await connect((await getConfig()).address)
       if (!reply.ok) return { ok: false, error: reply.error }
       if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
       if (needsToken(reply.body)) return { ok: false, error: 'need_token' }
@@ -103,16 +119,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: false, error: 'invalid_token' }
     }
     try {
-      const address = await getAddress()
-      if (!address.localPort) return { ok: false, error: 'remote' }
-      if (address.origin !== input.address) return { ok: false, error: 'address_changed' }
-      await changeServer(address)
+      const config = await getConfig()
+      if (!config.address.localPort) return { ok: false, error: 'remote' }
+      if (config.address.origin !== input.address) return { ok: false, error: 'address_changed' }
+      await changeServer(config.origin, config.bindHost)
       if (!owned) {
-        const discovered = await connect(address)
+        const discovered = await connect(config.address)
         if (!discovered.ok) return { ok: false, error: discovered.error }
         if (!needsToken(discovered.body) && !toSnapshot(discovered.body)) return { ok: false, error: 'invalid' }
       }
-      const reply = await requestService(address.origin, lifetime.signal, owned, input.token.trim())
+      const reply = await requestService(config.origin, lifetime.signal, owned, input.token.trim())
       if (!reply.ok) return { ok: false, error: reply.status === 400 ? 'invalid_token' : reply.error }
       if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
       if (needsToken(reply.body)) return { ok: false, error: 'need_token' }

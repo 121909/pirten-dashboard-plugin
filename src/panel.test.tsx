@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import { assert, mockHost, mount } from 'orca/testing'
-import { ADDRESS_KEY, DEFAULT_ADDRESS } from './address'
+import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import * as panel from './panel'
 import type { DashboardReply, DashboardSnapshot } from './protocol'
 import { fixtureOnly, snapshotFixture } from './test-fixture'
@@ -206,6 +206,29 @@ test('saves a remote address and offers remote configuration guidance without a 
     assert.equal(host.data().storage[ADDRESS_KEY], 'https://remote.example:8765')
     assert.ok(view.find({ text: '请在远程看板所在机器上配置 Token。' }))
     assert.equal(view.find({ label: 'Pirten Token' }), null)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('validates and persists the local service bind host with a LAN safety hint', async () => {
+  const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }) } })
+  const view = await mount(panel, { host })
+  try {
+    await view.toggle({ type: 'Collapsible', label: '看板地址' })
+    await view.type({ label: '本地服务监听地址' }, '0.0.0.0', { replace: true })
+    assert.ok(view.find({ text: /非回环监听会允许局域网其他设备读取看板/ }))
+    await view.press({ text: '保存监听地址' })
+    assert.equal(host.data().storage[BIND_HOST_KEY], '0.0.0.0')
+
+    await view.type({ label: '本地服务监听地址' }, 'localhost', { replace: true })
+    await view.press({ text: '保存监听地址' })
+    assert.equal(host.data().storage[BIND_HOST_KEY], '127.0.0.1')
+
+    await view.type({ label: '本地服务监听地址' }, 'not-an-ip', { replace: true })
+    await view.press({ text: '保存监听地址' })
+    assert.equal(host.data().storage[BIND_HOST_KEY], '127.0.0.1')
+    assert.ok(view.find({ text: /请输入合法的 IPv4 地址或 localhost/ }))
   } finally {
     await view.unmount()
   }
