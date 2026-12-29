@@ -1,0 +1,24 @@
+{
+  "manifestVersion": 2,
+  "id": "pirten-dashboard",
+  "name": "Pirten 看板",
+  "version": "0.1.0",
+  "description": "在 Orca 侧栏查看本机 Pirten 质量看板的只读快照。",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "pirten-dashboard",
+        "title": "Pirten 看板",
+        "icon": "bar-chart-3",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  }
+}
