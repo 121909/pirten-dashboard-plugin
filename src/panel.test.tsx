@@ -1,10 +1,15 @@
-import { assert, mockHost, mount, test } from 'orca/testing'
+import { test } from 'node:test'
+import { assert, mockHost, mount } from 'orca/testing'
 import { ADDRESS_KEY, DEFAULT_ADDRESS } from './address'
 import * as panel from './panel'
-import type { DashboardReply } from './protocol'
+import type { DashboardReply, DashboardSnapshot } from './protocol'
 import { fixtureOnly, snapshotFixture } from './test-fixture'
 
-test('loads a snapshot, retains it during a failed refresh and displays recovery', async () => {
+const autoRefreshSwitch = { type: 'Switch', label: '自动刷新 (30s)' }
+const refreshIntervalMs = 30_000
+
+test('keeps the snapshot and manual error during a failed automatic retry, then displays recovery', async ({ mock }) => {
+  mock.timers.enable({ apis: ['setInterval'] })
   let next: DashboardReply = { ok: true, snapshot: snapshotFixture }
   const host = mockHost({ requests: { 'dashboard.read': () => next } })
   const view = await mount(panel, { host })
@@ -17,11 +22,19 @@ test('loads a snapshot, retains it during a failed refresh and displays recovery
 
     next = { ok: false, error: 'unavailable' }
     await view.press({ text: '刷新' })
+    const manualError = view.find({ type: 'Callout' })?.text
+    assert.match(manualError ?? '', /无法连接 Pirten 看板/)
     assert.ok(view.find({ text: '下方仍显示上一次成功读取的快照。' }))
     assert.ok(view.find({ type: 'Heading', text: '87.5%' }))
 
+    next = { ok: false, error: 'http' }
+    mock.timers.tick(refreshIntervalMs)
+    await view.settled()
+    assert.equal(view.find({ type: 'Callout' })?.text, manualError)
+
     next = { ok: true, snapshot: { ...snapshotFixture, cached: true, suspended: true, recent: [] } }
-    await view.press({ text: '刷新' })
+    mock.timers.tick(refreshIntervalMs)
+    await view.settled()
     assert.ok(view.find({ text: '已暂停' }))
     assert.ok(view.find({ text: '缓存' }))
     assert.ok(view.find({ label: '暂无记录' }))
@@ -30,6 +43,129 @@ test('loads a snapshot, retains it during a failed refresh and displays recovery
     assert.deepEqual(view.warnings, [])
     assert.deepEqual(view.refusals, [])
   } finally {
+    await view.unmount()
+  }
+})
+
+test('shows a missing reason only for records that have not passed', async () => {
+  const record = snapshotFixture.recent[0]
+  let next: DashboardSnapshot = {
+    ...snapshotFixture,
+    recent: [
+      { ...record, verdict: 'pass', reason: null },
+      { ...record, verdict: 'pass', reason: '' },
+      { ...record, verdict: 'pass', reason: '符合质量要求' }
+    ]
+  }
+  const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
+  const view = await mount(panel, { host })
+  try {
+    assert.equal(view.findAll({ type: 'Badge', text: '通过' }).length, 3)
+    assert.ok(view.find({ text: '符合质量要求' }))
+    assert.equal(view.find({ text: '原因未提供' }), null)
+
+    next = { ...next, recent: [...next.recent, { ...record, verdict: 'fail', reason: null }] }
+    await view.press({ text: '刷新' })
+    assert.ok(view.find({ type: 'Badge', text: '未通过' }))
+    assert.equal(view.findAll({ type: 'Text', text: '原因未提供' }).length, 1)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('refreshes every 30 seconds while visible, persists the switch and cancels the timer on close', async ({ mock }) => {
+  mock.timers.enable({ apis: ['setInterval'] })
+  const schedule = mock.method(globalThis, 'setInterval')
+  const cancel = mock.method(globalThis, 'clearInterval')
+  let reads = 0
+  const host = mockHost({ requests: { 'dashboard.read': () => {
+    reads++
+    return { ok: true, snapshot: snapshotFixture }
+  } } })
+  const view = await mount(panel, { host })
+  try {
+    assert.equal(view.valueOf(autoRefreshSwitch), true)
+    assert.equal(reads, 1)
+    mock.timers.tick(refreshIntervalMs - 1)
+    await view.settled()
+    assert.equal(reads, 1)
+    mock.timers.tick(1)
+    await view.settled()
+    assert.equal(reads, 2)
+
+    await view.setVisible(false)
+    mock.timers.tick(refreshIntervalMs)
+    await view.settled()
+    assert.equal(reads, 2)
+    await view.setVisible(true)
+    mock.timers.tick(refreshIntervalMs)
+    await view.settled()
+    assert.equal(reads, 3)
+
+    await view.toggle(autoRefreshSwitch)
+    assert.equal(view.valueOf(autoRefreshSwitch), false)
+    assert.equal(host.data().storage.autoRefresh, false)
+    mock.timers.tick(refreshIntervalMs)
+    await view.settled()
+    assert.equal(reads, 3)
+    await view.press({ text: '刷新' })
+    assert.equal(reads, 4)
+  } finally {
+    await view.unmount()
+  }
+  const timers = schedule.mock.calls.filter(call => call.arguments[1] === refreshIntervalMs)
+  assert.equal(timers.length, 1)
+  assert.ok(cancel.mock.calls.some(call => call.arguments[0] === timers[0].result))
+
+  const reopened = await mount(panel, { host })
+  try {
+    assert.equal(reopened.valueOf(autoRefreshSwitch), false)
+    assert.equal(reads, 5)
+    mock.timers.tick(refreshIntervalMs)
+    await reopened.settled()
+    assert.equal(reads, 5)
+    await reopened.toggle(autoRefreshSwitch)
+    assert.equal(host.data().storage.autoRefresh, true)
+    mock.timers.tick(refreshIntervalMs)
+    await reopened.settled()
+    assert.equal(reads, 6)
+  } finally {
+    await reopened.unmount()
+  }
+})
+
+test('skips automatic reads while busy and keeps the last snapshot when a retry fails', async ({ mock }) => {
+  mock.timers.enable({ apis: ['setInterval'] })
+  let startRead!: () => void
+  let finishRead!: (reply: DashboardReply) => void
+  const readStarted = new Promise<void>(resolve => { startRead = resolve })
+  const pendingRead = new Promise<DashboardReply>(resolve => { finishRead = resolve })
+  let reads = 0
+  const host = mockHost({ requests: { 'dashboard.read': () => {
+    reads++
+    if (reads === 2) {
+      startRead()
+      return pendingRead
+    }
+    return { ok: true, snapshot: { ...snapshotFixture, passRate: reads === 1 ? 87.5 : 90 } }
+  } } })
+  const view = await mount(panel, { host })
+  try {
+    mock.timers.tick(refreshIntervalMs)
+    await readStarted
+    mock.timers.tick(refreshIntervalMs * 2)
+    finishRead({ ok: false, error: 'unavailable' })
+    await view.settled()
+    assert.equal(reads, 2)
+    assert.ok(view.find({ type: 'Heading', text: '87.5%' }))
+    assert.equal(view.find({ type: 'Callout' }), null)
+
+    mock.timers.tick(refreshIntervalMs)
+    await view.settled()
+    assert.equal(reads, 3)
+    assert.ok(view.find({ type: 'Heading', text: '90%' }))
+  } finally {
+    finishRead({ ok: false, error: 'unavailable' })
     await view.unmount()
   }
 })

@@ -1,6 +1,6 @@
 import {
   atom, Badge, Box, Button, Callout, Collapsible, EmptyState, Grid, Heading, Input, KeyValue,
-  plugin, Progress, read, RelativeTime, Row, Separator, set, Spinner, Stack, Text,
+  plugin, Progress, read, RelativeTime, Row, Separator, set, Spinner, Stack, Switch, Text,
   storage, type PanelContext, type Tone
 } from 'orca'
 import { ADDRESS_KEY, DEFAULT_ADDRESS, parseAddress } from './address'
@@ -9,6 +9,8 @@ import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 const snapshot = atom<DashboardSnapshot | null>(null)
 const loading = atom(false)
 const error = atom<string | null>(null)
+const autoRefresh = atom('autoRefresh', true, { persist: 'storage' })
+const refreshIntervalSeconds = 30
 const needsToken = atom(false)
 const address = atom(DEFAULT_ADDRESS)
 const addressDraft = atom(DEFAULT_ADDRESS)
@@ -48,35 +50,38 @@ const verdictLabels: Record<RecentRecord['verdict'], { label: string; tone: Tone
   unknown: { label: '判定未知', tone: 'neutral' }
 }
 
-async function run(message: string, action: (signal: AbortSignal | undefined) => Promise<void>): Promise<void> {
+async function run(
+  message: string, action: (signal: AbortSignal) => Promise<void>, automatic = false
+): Promise<void> {
   const signal = panelSignal
-  if (read(loading) || signal?.aborted) return
+  if (!signal || signal.aborted || read(loading)) return
 
   set(loading, true)
-  set(error, null)
+  if (!automatic) set(error, null)
   try {
     await action(signal)
   } catch {
-    if (!signal?.aborted) set(error, message)
+    if (!signal.aborted && (!automatic || !read(snapshot))) set(error, message)
   } finally {
-    if (!signal?.aborted) set(loading, false)
+    if (!signal.aborted) set(loading, false)
   }
 }
 
-async function readSnapshot(signal: AbortSignal | undefined): Promise<void> {
+async function readSnapshot(signal: AbortSignal, automatic = false): Promise<void> {
   const reply = await plugin.request('dashboard.read', undefined, { signal, timeoutMs: 110_000 })
-  if (signal?.aborted) return
+  if (signal.aborted) return
   if (reply.ok) {
     set(snapshot, reply.snapshot)
     set(needsToken, false)
+    set(error, null)
   } else {
     set(needsToken, reply.error === 'need_token' || read(needsToken))
-    set(error, errors[reply.error])
+    if (!automatic || !read(snapshot) || reply.error === 'need_token') set(error, errors[reply.error])
   }
 }
 
-function refresh(): Promise<void> {
-  return run('无法读取 Pirten 看板，请重试。', readSnapshot)
+function refresh(automatic = false): Promise<void> {
+  return run('无法读取 Pirten 看板，请重试。', signal => readSnapshot(signal, automatic), automatic)
 }
 
 function clearTokenDraft(): void {
@@ -93,7 +98,7 @@ function saveAddress(): Promise<void> {
       return
     }
     await storage.set(ADDRESS_KEY, next.origin)
-    if (signal?.aborted) return
+    if (signal.aborted) return
     if (next.origin !== read(address)) {
       set(snapshot, null)
       set(needsToken, false)
@@ -113,13 +118,13 @@ function saveToken(): Promise<void> {
     const reply = await plugin.request('dashboard.saveToken', { address: read(address), token }, {
       signal, timeoutMs: 115_000
     })
-    if (signal?.aborted) return
+    if (signal.aborted) return
     if (reply.ok) await readSnapshot(signal)
     else set(error, errors[reply.error])
   })
 }
 
-export function setup({ signal }: PanelContext): () => void {
+export function setup({ signal, visible }: PanelContext): () => void {
   panelSignal = signal
   void run('无法读取 Pirten 看板，请重试。', async () => {
     const saved = parseAddress(await storage.get(ADDRESS_KEY))?.origin ?? DEFAULT_ADDRESS
@@ -128,7 +133,17 @@ export function setup({ signal }: PanelContext): () => void {
     set(addressDraft, saved)
     await readSnapshot(signal)
   })
-  return () => { tokenDraft = '' }
+  const timer = setInterval(() => {
+    if (!signal.aborted && read(visible) && read(autoRefresh)) void refresh(true)
+  }, refreshIntervalSeconds * 1000)
+
+  return () => {
+    clearInterval(timer)
+    if (panelSignal === signal) {
+      panelSignal = undefined
+      tokenDraft = ''
+    }
+  }
 }
 
 function displayPercent(value: number | null): string {
@@ -184,6 +199,7 @@ function Overview({ value }: { value: DashboardSnapshot }) {
 
 function RecordRow({ entry }: { entry: RecentRecord }) {
   const verdict = verdictLabels[entry.verdict]
+  const reason = entry.reason || (entry.verdict === 'pass' ? null : '原因未提供')
   const time = entry.judgedAt ?? entry.recordedAt
   return (
     <Box border background="card" padding="sm" radius="md" gap="xs">
@@ -191,7 +207,7 @@ function RecordRow({ entry }: { entry: RecentRecord }) {
         <Badge tone={verdict.tone}>{verdict.label}</Badge>
         <Text muted size="xs">采纳 {entry.adoption ?? '未知'}</Text>
       </Row>
-      <Text size="sm">{entry.reason ?? '原因未提供'}</Text>
+      {reason && <Text size="sm">{reason}</Text>}
       <Text muted size="xs">轮次 · 用户 {entry.userTurns ?? '—'} / 助手 {entry.assistantTurns ?? '—'}</Text>
       {time !== null && (
         <Text muted size="xs">{entry.judgedAt !== null ? '判定' : '记录'}于 {dateFormat.format(time)}</Text>
@@ -209,7 +225,7 @@ export default function Panel() {
 
   return (
     <Box padding="md" gap="md">
-      <Row justify="between" align="center" wrap>
+      <Row justify="between" align="center" gap="sm" wrap>
         <Row gap="xs" align="center" wrap>
           <Text weight="semibold" size="sm">快照</Text>
           {value?.fetchedAt != null && <RelativeTime at={value.fetchedAt} muted />}
@@ -219,9 +235,16 @@ export default function Panel() {
             </Badge>
           )}
         </Row>
-        <Button size="sm" variant="outline" icon="refresh" disabled={busy} onPress={refresh}>
-          {busy ? '读取中…' : '刷新'}
-        </Button>
+        <Row gap="sm" align="center" wrap>
+          <Switch
+            label={`自动刷新 (${refreshIntervalSeconds}s)`}
+            checked={read(autoRefresh)}
+            onChange={checked => set(autoRefresh, checked)}
+          />
+          <Button size="sm" variant="outline" icon="refresh" disabled={busy} onPress={() => refresh()}>
+            {busy ? '读取中…' : '刷新'}
+          </Button>
+        </Row>
       </Row>
       <Collapsible title="看板地址">
         <Stack gap="sm">
