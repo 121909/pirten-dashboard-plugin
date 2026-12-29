@@ -12,6 +12,7 @@ export default defineCheck({
     }
   },
   suspended: {
+    storage: { autoRefresh: false },
     requests: {
       'dashboard.read': () => ({
         ok: true,
