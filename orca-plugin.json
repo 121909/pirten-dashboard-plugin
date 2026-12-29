@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pirten-dashboard",
   "name": "Pirten 看板",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "在 Orca 侧栏查看 Pirten 质量看板，支持启动本机服务或连接已有服务。",
   "engines": {
     "orca": ">=1.4.248"
