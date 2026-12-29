@@ -70,11 +70,16 @@ export async function startLocalServer(
     await closed
   }
 
+  // 0.0.0.0 accepts loopback probes; a specific non-loopback bind must be probed at itself.
+  const probeOrigin = bindHost === '0.0.0.0' || bindHost === '127.0.0.1'
+    ? origin
+    : (() => { const url = new URL(origin); url.hostname = bindHost; return url.origin })()
+
   let ready = false
   try {
     while (running && !signal.aborted) {
       try {
-        const response = await fetch(`${origin}/api/health`, {
+        const response = await fetch(`${probeOrigin}/api/health`, {
           headers,
           credentials: 'omit',
           redirect: 'error',
@@ -83,7 +88,7 @@ export async function startLocalServer(
         const health = await response.json()
         if (running && child.pid !== undefined && response.ok && health?.pid === child.pid) {
           ready = true
-          return { origin, bindHost, headers, running: () => running, stop }
+          return { origin: probeOrigin, bindHost, headers, running: () => running, stop }
         }
       } catch {
         // The port is usually closed until Python has finished importing.

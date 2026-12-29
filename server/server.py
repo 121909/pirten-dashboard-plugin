@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
@@ -176,6 +176,15 @@ def save_token(token: str, ua: str, refresh: str) -> dict:
     return {"ok": True} if WORKER_KEY else get_data(force=True)
 
 
+class DashboardServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # BaseHTTPRequestHandler.server_bind calls socket.getfqdn(), which blocks ~10s
+        # on Windows with EasyTier / mihomo DNS; the JSON API never uses server_name.
+        super(HTTPServer, self).server_bind()
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -250,7 +259,7 @@ def stop_on_worker_exit():
 
 
 if __name__ == "__main__":
-    with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+    with DashboardServer((HOST, PORT), Handler) as server:
         if WORKER_KEY:
             threading.Thread(target=stop_on_worker_exit, daemon=True).start()
         server.serve_forever()

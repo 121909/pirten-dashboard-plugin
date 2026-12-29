@@ -257,6 +257,24 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
   }
 })
 
+test('reads a non-loopback bound service via loopback address and recovers without restarting it', async () => {
+  const bindHost = firstNonLoopbackIPv4()
+  if (!bindHost) return
+  const port = await listen()
+  await port.close()
+  const host = mockHost({ storage: { [ADDRESS_KEY]: port.origin, [BIND_HOST_KEY]: bindHost } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const read = await worker.request('dashboard.read')
+    assert.deepEqual(read, { ok: false, error: 'need_token' })
+    // Second read must keep using the same process rather than restarting on origin mismatch.
+    const again = await worker.request('dashboard.read')
+    assert.deepEqual(again, { ok: false, error: 'need_token' })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('prefers secrets for managed credentials and migrates the storage fallback when available', async () => {
   const key = 'pirtenCredentials'
   const record = { auth_token: fixtureOnly }

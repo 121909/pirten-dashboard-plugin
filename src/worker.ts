@@ -49,14 +49,6 @@ async function requestService(
   return { ok: false, error: 'http', status: response.status }
 }
 
-function serviceOrigin(address: Address, bindHost: string): string {
-  if (!address.localPort) return address.origin
-  const host = bindHost === '0.0.0.0' || bindHost === '127.0.0.1' ? '127.0.0.1' : bindHost
-  const origin = new URL(address.origin)
-  origin.hostname = host
-  return origin.origin
-}
-
 let shutdown: (() => Promise<void>) | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -72,17 +64,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     return result
   }
 
-  async function getConfig(): Promise<{ address: Address; bindHost: string; origin: string }> {
+  async function getConfig(): Promise<{ address: Address; bindHost: string }> {
     const [savedAddress, savedBindHost] = await Promise.all([
       orca.storage.get(ADDRESS_KEY), orca.storage.get(BIND_HOST_KEY)
     ])
     const address = parseAddress(savedAddress) ?? parseAddress(DEFAULT_ADDRESS)!
     const bindHost = parseBindHost(savedBindHost) ?? DEFAULT_BIND_HOST
-    return { address, bindHost, origin: serviceOrigin(address, bindHost) }
+    return { address, bindHost }
   }
 
-  async function changeServer(origin: string, bindHost: string): Promise<void> {
-    if (owned && (owned.origin !== origin || owned.bindHost !== bindHost || !owned.running())) {
+  async function changeServer(address: Address, bindHost: string): Promise<void> {
+    // Compare only the port: owned.origin may hold a non-loopback probe URL.
+    if (owned && (owned.bindHost !== bindHost || !owned.running()
+      || new URL(owned.origin).port !== new URL(address.origin).port)) {
       await owned.stop()
       owned = undefined
     }
@@ -90,15 +84,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function connect(address: Address): Promise<ServiceReply> {
     const bindHost = parseBindHost(await orca.storage.get(BIND_HOST_KEY)) ?? DEFAULT_BIND_HOST
-    const origin = serviceOrigin(address, bindHost)
-    await changeServer(origin, bindHost)
-    const reply = await requestService(origin, lifetime.signal, owned)
+    await changeServer(address, bindHost)
+    const reply = await requestService(owned?.origin ?? address.origin, lifetime.signal, owned)
     if (reply.ok || reply.error !== 'unavailable' || owned || !address.localPort || lifetime.signal.aborted) return reply
 
     credentials ??= await openCredentials(orca)
-    owned = await startLocalServer(origin, address.localPort, credentials.value, lifetime.signal, bindHost)
+    owned = await startLocalServer(address.origin, address.localPort, credentials.value, lifetime.signal, bindHost)
     if (!owned) return reply
-    return requestService(origin, lifetime.signal, owned)
+    return requestService(owned.origin, lifetime.signal, owned)
   }
 
   async function readDashboard(): Promise<DashboardReply> {
@@ -122,13 +115,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const config = await getConfig()
       if (!config.address.localPort) return { ok: false, error: 'remote' }
       if (config.address.origin !== input.address) return { ok: false, error: 'address_changed' }
-      await changeServer(config.origin, config.bindHost)
+      await changeServer(config.address, config.bindHost)
       if (!owned) {
         const discovered = await connect(config.address)
         if (!discovered.ok) return { ok: false, error: discovered.error }
         if (!needsToken(discovered.body) && !toSnapshot(discovered.body)) return { ok: false, error: 'invalid' }
       }
-      const reply = await requestService(config.origin, lifetime.signal, owned, input.token.trim())
+      const reply = await requestService(owned?.origin ?? config.address.origin, lifetime.signal, owned, input.token.trim())
       if (!reply.ok) return { ok: false, error: reply.status === 400 ? 'invalid_token' : reply.error }
       if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
       if (needsToken(reply.body)) return { ok: false, error: 'need_token' }
