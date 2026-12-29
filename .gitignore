@@ -1,3 +1,27 @@
 credentials.json
 server.log
 local-config/
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Local development notes
+/AGENTS.md
+/CLAUDE.md
+/local-config/
+# Build outputs
+/bin/
+/dist/
+/backend/web/dist/
+/frontend/dist/
+/frontend/node_modules/
+/data/
+*.exe
+*.out
+*.zip
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
