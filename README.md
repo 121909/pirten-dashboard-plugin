@@ -4,26 +4,41 @@
 
 ## 加载与打开
 
-需要 Orca 1.4.248 或更新版本。Orca worker 必须与在 `127.0.0.1:8765` 监听的 Pirten 服务运行在同一台机器上。
+需要 Orca 1.4.248 或更新版本。首次安装或升级时，Orca 会请求运行 trusted worker、保存看板地址和保存凭据的权限。
 
-本仓库根目录即插件根目录，以下命令在仓库根目录运行。首次加载时，CLI 会列出所需的 trusted worker 执行权限和带审批指纹的命令。确认权限后，按 CLI 提示重新加载。
+本仓库根目录即插件根目录。开发时在仓库根目录运行以下命令，并按 CLI 提示使用审批指纹重新加载。
 
 ```sh
 "${ORCA_CLI_COMMAND:-orca}" plugin dev load "$PWD/." --json
 "${ORCA_CLI_COMMAND:-orca}" plugin open local.pirten-dashboard --panel pirten-dashboard --json
 ```
 
-面板打开时读取一次，之后点击「刷新」即可重新读取。刷新失败时会保留面板内上一次成功的快照。顶部显示快照的获取时间、相对时间和服务端缓存状态。
+## 在 Windows 首次配置本机看板
 
-Worker 只向 `http://127.0.0.1:8765/api/data` 发出普通 GET 请求。发送给面板的数据来自固定的字段清单。插件无需填写凭据，也没有申请 Orca 的存储、密钥或其他附加能力。
+1. 在运行 Orca worker 的 Windows 主机安装 Python 3.10 或更新版本，并让 `python`、`py -3` 或 `python3` 可以在终端运行。Linux 和 macOS 使用 `python3` 或 `python`。打包的 Python 服务只使用标准库。
+2. 打开「Pirten 看板」，保留默认地址 `http://127.0.0.1:8765`。如需换端口，在「看板地址」中输入新的 HTTP 基础地址，点击「保存地址」。`localhost` 会解析为 IPv4 回环地址。
+3. 面板显示「未配置 Token 或 Token 已失效」时，将登录 Pirten 后复制的 `auth_token`、Bearer Token 或包含 `auth_token`、`userAgent` 和可选 `refresh_token` 的 JSON 粘贴到密码框。点击「保存 Token」后，面板会立即重新读取。若 Token 被拒，请重新从登录的浏览器复制，带上对应的 User-Agent。
+
+插件会先探测已运行的服务。需要时会自动启动打包的 `server/server.py`，在配置端口上仅监听 `127.0.0.1`，并在 worker 停止时回收它。自带服务的凭据优先保存在 Orca 的加密 secrets 中。宿主无法提供加密存储时，凭据存于插件的普通 storage。由你单独运行的本机服务自行管理其凭据。
+
+## 连接远程看板
+
+在「看板地址」中填写已有服务的 HTTP 或 HTTPS 基础地址，例如 `http://hostdzire:8765`。远程地址仅用于读取快照。若面板提示需要 Token，请到远程看板所在机器上配置。
+
+面板打开时自动读取，之后可点击「刷新」。同一地址刷新失败时，面板会保留上一次成功的快照。
 
 ## 验证
 
 ```sh
+"${ORCA_CLI_COMMAND:-orca}" plugin types .
 "${ORCA_CLI_COMMAND:-orca}" plugin validate . --json
 "${ORCA_CLI_COMMAND:-orca}" plugin test . --json
 "${ORCA_CLI_COMMAND:-orca}" plugin check . --json
+npm ci
+npx tsc -p .
 ```
+
+测试包含一次真实的本机 Python 进程启动与清理，需要 Python 3.10 或更新版本。
 
 在有 Orca 桌面窗口且窗口已隐藏或最小化的环境中，可以用合成数据截图。
 

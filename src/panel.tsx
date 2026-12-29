@@ -1,19 +1,31 @@
 import {
-  atom, Badge, Box, Button, Callout, Collapsible, EmptyState, Grid, Heading, KeyValue,
+  atom, Badge, Box, Button, Callout, Collapsible, EmptyState, Grid, Heading, Input, KeyValue,
   plugin, Progress, read, RelativeTime, Row, Separator, set, Spinner, Stack, Text,
-  type PanelContext, type Tone
+  storage, type PanelContext, type Tone
 } from 'orca'
-import type { DashboardReply, DashboardSnapshot, RecentRecord } from './protocol'
+import { ADDRESS_KEY, DEFAULT_ADDRESS, parseAddress } from './address'
+import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 
 const snapshot = atom<DashboardSnapshot | null>(null)
 const loading = atom(false)
 const error = atom<string | null>(null)
+const needsToken = atom(false)
+const address = atom(DEFAULT_ADDRESS)
+const addressDraft = atom(DEFAULT_ADDRESS)
+const hasTokenDraft = atom(false)
+const tokenInputKey = atom(0)
+let tokenDraft = ''
 let panelSignal: AbortSignal | undefined
 
-const errors: Record<Extract<DashboardReply, { ok: false }>['error'], string> = {
-  unavailable: '无法连接本机 Pirten 看板，请检查 8765 端口上的服务。',
-  http: '本机 Pirten 看板返回了 HTTP 错误。',
-  invalid: '本机 Pirten 看板未返回可用快照。'
+const errors: Record<Extract<TokenReply, { ok: false }>['error'], string> = {
+  unavailable: '无法连接 Pirten 看板。请检查地址和端口。本机自动启动需要 Python 3.10 或更新版本。',
+  http: 'Pirten 看板返回了 HTTP 错误。',
+  invalid: 'Pirten 看板未返回可用数据。',
+  credentials: '无法读取或保存 Pirten 配置。',
+  need_token: '未配置 Token 或 Token 已失效。',
+  invalid_token: '无法识别这段 Token，请检查粘贴内容。',
+  remote: '请在远程看板所在机器上配置 Token。',
+  address_changed: '看板地址已更改，请重新打开面板后再保存 Token。'
 }
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -36,27 +48,87 @@ const verdictLabels: Record<RecentRecord['verdict'], { label: string; tone: Tone
   unknown: { label: '判定未知', tone: 'neutral' }
 }
 
-async function refresh(): Promise<void> {
+async function run(message: string, action: (signal: AbortSignal | undefined) => Promise<void>): Promise<void> {
   const signal = panelSignal
   if (read(loading) || signal?.aborted) return
 
   set(loading, true)
   set(error, null)
   try {
-    const reply = await plugin.request('dashboard.read', undefined, { signal, timeoutMs: 8_000 })
-    if (signal?.aborted) return
-    if (reply.ok) set(snapshot, reply.snapshot)
-    else set(error, errors[reply.error])
+    await action(signal)
   } catch {
-    if (!signal?.aborted) set(error, '无法读取 Pirten 看板，请重试。')
+    if (!signal?.aborted) set(error, message)
   } finally {
     if (!signal?.aborted) set(loading, false)
   }
 }
 
-export function setup({ signal }: PanelContext): void {
+async function readSnapshot(signal: AbortSignal | undefined): Promise<void> {
+  const reply = await plugin.request('dashboard.read', undefined, { signal, timeoutMs: 110_000 })
+  if (signal?.aborted) return
+  if (reply.ok) {
+    set(snapshot, reply.snapshot)
+    set(needsToken, false)
+  } else {
+    set(needsToken, reply.error === 'need_token' || read(needsToken))
+    set(error, errors[reply.error])
+  }
+}
+
+function refresh(): Promise<void> {
+  return run('无法读取 Pirten 看板，请重试。', readSnapshot)
+}
+
+function clearTokenDraft(): void {
+  tokenDraft = ''
+  set(hasTokenDraft, false)
+  set(tokenInputKey, read(tokenInputKey) + 1)
+}
+
+function saveAddress(): Promise<void> {
+  return run('无法保存看板地址，请重试。', async signal => {
+    const next = parseAddress(read(addressDraft))
+    if (!next) {
+      set(error, '请输入 HTTP 或 HTTPS 基础地址，例如 http://127.0.0.1:8765。')
+      return
+    }
+    await storage.set(ADDRESS_KEY, next.origin)
+    if (signal?.aborted) return
+    if (next.origin !== read(address)) {
+      set(snapshot, null)
+      set(needsToken, false)
+      clearTokenDraft()
+    }
+    set(address, next.origin)
+    set(addressDraft, next.origin)
+    await readSnapshot(signal)
+  })
+}
+
+function saveToken(): Promise<void> {
+  return run('无法保存 Token，请重试。', async signal => {
+    const token = tokenDraft
+    if (!token.trim()) return
+    clearTokenDraft()
+    const reply = await plugin.request('dashboard.saveToken', { address: read(address), token }, {
+      signal, timeoutMs: 115_000
+    })
+    if (signal?.aborted) return
+    if (reply.ok) await readSnapshot(signal)
+    else set(error, errors[reply.error])
+  })
+}
+
+export function setup({ signal }: PanelContext): () => void {
   panelSignal = signal
-  void refresh()
+  void run('无法读取 Pirten 看板，请重试。', async () => {
+    const saved = parseAddress(await storage.get(ADDRESS_KEY))?.origin ?? DEFAULT_ADDRESS
+    if (signal.aborted) return
+    set(address, saved)
+    set(addressDraft, saved)
+    await readSnapshot(signal)
+  })
+  return () => { tokenDraft = '' }
 }
 
 function displayPercent(value: number | null): string {
@@ -132,6 +204,8 @@ export default function Panel() {
   const value = read(snapshot)
   const busy = read(loading)
   const message = read(error)
+  const needsConfig = read(needsToken)
+  const local = parseAddress(read(address))?.localPort != null
 
   return (
     <Box padding="md" gap="md">
@@ -149,12 +223,35 @@ export default function Panel() {
           {busy ? '读取中…' : '刷新'}
         </Button>
       </Row>
+      <Collapsible title="看板地址">
+        <Stack gap="sm">
+          <Input label="看板基础地址" value={read(addressDraft)} disabled={busy} maxLength={2048} onChange={value => set(addressDraft, value)} />
+          <Button size="sm" variant="outline" disabled={busy} onPress={saveAddress}>保存地址</Button>
+        </Stack>
+      </Collapsible>
       {message && (
-        <Callout tone="warning" title="读取失败">
+        <Callout tone="warning">
           <Text>{message}</Text>
           {value && <Text muted size="xs">下方仍显示上一次成功读取的快照。</Text>}
         </Callout>
       )}
+      {needsConfig && (local ? (
+        <Stack gap="sm">
+          <Input
+            key={read(tokenInputKey)}
+            label="Pirten Token"
+            type="password"
+            placeholder="粘贴 Token 或 JSON"
+            maxLength={16384}
+            disabled={busy}
+            onChange={value => {
+              tokenDraft = value
+              set(hasTokenDraft, !!value.trim())
+            }}
+          />
+          <Button size="sm" disabled={busy || !read(hasTokenDraft)} onPress={saveToken}>保存 Token</Button>
+        </Stack>
+      ) : <Text muted size="sm">{errors.remote}</Text>)}
       {!value && busy && <Spinner label="正在读取 Pirten 看板" />}
       {value && (
         <Stack gap="md">

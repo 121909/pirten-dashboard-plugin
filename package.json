@@ -1,0 +1,8 @@
+{
+  "name": "pirten-dashboard-plugin",
+  "private": true,
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

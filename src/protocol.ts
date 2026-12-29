@@ -27,12 +27,19 @@ export type DashboardSnapshot = {
   recent: RecentRecord[]
 }
 
+export type DashboardError = 'unavailable' | 'http' | 'invalid' | 'need_token' | 'credentials'
+
 export type DashboardReply =
   | { ok: true; snapshot: DashboardSnapshot }
-  | { ok: false; error: 'unavailable' | 'http' | 'invalid' }
+  | { ok: false; error: DashboardError }
+
+export type TokenReply =
+  | { ok: true; tokenConfigured: true }
+  | { ok: false; error: DashboardError | 'remote' | 'invalid_token' | 'address_changed' }
 
 declare module 'orca' {
   interface PluginRequests {
     'dashboard.read': { output: DashboardReply }
+    'dashboard.saveToken': { input: { address: string; token: string }; output: TokenReply }
   }
 }

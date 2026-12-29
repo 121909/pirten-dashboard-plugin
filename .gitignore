@@ -1,4 +1,6 @@
 credentials.json
+credentials.json.*
+__pycache__/
 server.log
 local-config/
 # Environment & Secrets

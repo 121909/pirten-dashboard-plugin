@@ -1,4 +1,8 @@
-import { assert, mountWorker, test } from 'orca/testing'
+import { once } from 'node:events'
+import { createServer, type RequestListener } from 'node:http'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { ADDRESS_KEY, DEFAULT_ADDRESS } from './address'
+import { openCredentials } from './credentials'
 import { toSnapshot } from './dashboard'
 import { apiFixture, fixtureOnly, snapshotFixture } from './test-fixture'
 import * as main from './worker'
@@ -38,7 +42,7 @@ test('preserves zero values and accepts quality standing when summary is absent'
   assert.equal(toSnapshot({ ok: true }), null)
 })
 
-test('worker reads the fixed endpoint without credentials, redirects or duplicate concurrent requests', async () => {
+test('worker reads the default endpoint without credentials, redirects or duplicate concurrent requests', async () => {
   const originalFetch = globalThis.fetch
   const worker = await mountWorker(main)
   const calls: { url: string; init: RequestInit | undefined }[] = []
@@ -64,10 +68,20 @@ test('worker reads the fixed endpoint without credentials, redirects or duplicat
 
 test('worker reports fixed errors and releases a failed request for retry', async () => {
   const originalFetch = globalThis.fetch
-  const worker = await mountWorker(main)
+  const address = 'https://remote.example:8765'
+  const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: address } }) })
+  const calls: string[] = []
   try {
-    globalThis.fetch = async () => { throw new Error(fixtureOnly) }
+    globalThis.fetch = async url => {
+      calls.push(String(url))
+      throw new Error(fixtureOnly)
+    }
     assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'unavailable' })
+    assert.deepEqual(
+      await worker.request('dashboard.saveToken', { address, token: fixtureOnly }),
+      { ok: false, error: 'remote' }
+    )
+    assert.deepEqual(calls, [`${address}/api/data`])
     globalThis.fetch = async () => new Response(fixtureOnly, { status: 503 })
     assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'http' })
     globalThis.fetch = async () => new Response(fixtureOnly)
@@ -77,4 +91,114 @@ test('worker reports fixed errors and releases a failed request for retry', asyn
     globalThis.fetch = originalFetch
     await worker.deactivate()
   }
+})
+
+test('distinguishes missing and expired tokens and returns only a boolean after a local save', async () => {
+  const originalFetch = globalThis.fetch
+  const worker = await mountWorker(main)
+  let data = { ok: false, need_token: true, error: fixtureOnly }
+  const token = JSON.stringify({ auth_token: fixtureOnly, userAgent: 'synthetic-browser' })
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === 'POST') {
+        assert.equal(String(url), `${DEFAULT_ADDRESS}/api/token`)
+        assert.equal(init?.redirect, 'error')
+        assert.deepEqual(JSON.parse(String(init?.body)), { token })
+        return Response.json(apiFixture)
+      }
+      return Response.json(data)
+    }
+    assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'need_token' })
+    data = { ok: false, need_token: false, error: `Token 已失效: ${fixtureOnly}` }
+    assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'need_token' })
+    assert.deepEqual(
+      await worker.request('dashboard.saveToken', { address: DEFAULT_ADDRESS, token }),
+      { ok: true, tokenConfigured: true }
+    )
+    assert.deepEqual(worker.host.data().secrets, {})
+    assert.deepEqual(worker.logs, [])
+  } finally {
+    globalThis.fetch = originalFetch
+    await worker.deactivate()
+  }
+})
+
+async function listen(handler?: RequestListener) {
+  const service = createServer(handler)
+  service.listen(0, '127.0.0.1')
+  await once(service, 'listening')
+  const address = service.address()
+  if (!address || typeof address === 'string') throw new Error('Missing test port')
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((resolve, reject) => service.close(error => error ? reject(error) : resolve()))
+  }
+}
+
+test('deactivation leaves an existing loopback service running', async () => {
+  const service = await listen((_, res) => res.end(JSON.stringify(apiFixture)))
+  const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: service.origin } }) })
+  try {
+    assert.deepEqual(await worker.request('dashboard.read'), { ok: true, snapshot: snapshotFixture })
+    await worker.deactivate()
+    const response = await fetch(`${service.origin}/api/data`)
+    assert.equal(response.ok, true)
+    await response.body?.cancel()
+  } finally {
+    await worker.deactivate()
+    await service.close()
+  }
+})
+
+test('launches the bundled Python on an unused IPv4 loopback port and cleans it up', async () => {
+  const port = await listen()
+  await port.close()
+  const dataUrl = `${port.origin}/api/data`
+  const inheritedToken = process.env.PIRTEN_TOKEN
+  delete process.env.PIRTEN_TOKEN
+  const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: port.origin } }) })
+  try {
+    await assert.rejects(fetch(dataUrl))
+    assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'need_token' })
+    const response = await fetch(dataUrl)
+    assert.equal(response.ok, true)
+    assert.equal((await response.json()).need_token, true)
+    const unauthorized = await fetch(`${port.origin}/api/token`, { method: 'POST' })
+    assert.equal(unauthorized.status, 403)
+    await unauthorized.body?.cancel()
+    await worker.deactivate()
+    await assert.rejects(fetch(dataUrl))
+  } finally {
+    await worker.deactivate()
+    if (inheritedToken !== undefined) process.env.PIRTEN_TOKEN = inheritedToken
+  }
+})
+
+test('prefers secrets for managed credentials and migrates the storage fallback when available', async () => {
+  const key = 'pirtenCredentials'
+  const record = { auth_token: fixtureOnly }
+  const host = mockHost({ results: { 'secrets.protection': { status: 'unavailable' } } })
+  const worker = await mountWorker({
+    default: async orca => {
+      const credentials = await openCredentials(orca)
+      await credentials.save(record)
+    }
+  }, { host })
+  await worker.deactivate()
+  assert.deepEqual(host.data().secrets, {})
+  assert.equal(host.data().storage[key], JSON.stringify(record))
+
+  const protectedHost = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: { [key]: JSON.stringify(record) }
+  })
+  const reopened = await mountWorker({
+    default: async orca => {
+      const credentials = await openCredentials(orca)
+      assert.equal(credentials.value, JSON.stringify(record))
+    }
+  }, { host: protectedHost })
+  await reopened.deactivate()
+  assert.equal(protectedHost.data().secrets[key], JSON.stringify(record))
+  assert.equal(protectedHost.data().storage[key], undefined)
 })
