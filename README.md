@@ -6,10 +6,10 @@
 
 需要 Orca 1.4.248 或更新版本。Orca worker 必须与在 `127.0.0.1:8765` 监听的 Pirten 服务运行在同一台机器上。
 
-从仓库根目录运行以下命令。首次加载时，CLI 会列出所需的 trusted worker 执行权限和带审批指纹的命令。确认权限后，按 CLI 提示重新加载。
+本仓库根目录即插件根目录，以下命令在仓库根目录运行。首次加载时，CLI 会列出所需的 trusted worker 执行权限和带审批指纹的命令。确认权限后，按 CLI 提示重新加载。
 
 ```sh
-"${ORCA_CLI_COMMAND:-orca}" plugin dev load "$PWD/plugins/pirten-dashboard" --json
+"${ORCA_CLI_COMMAND:-orca}" plugin dev load "$PWD/." --json
 "${ORCA_CLI_COMMAND:-orca}" plugin open local.pirten-dashboard --panel pirten-dashboard --json
 ```
 
@@ -20,13 +20,13 @@ Worker 只向 `http://127.0.0.1:8765/api/data` 发出普通 GET 请求。发送�
 ## 验证
 
 ```sh
-"${ORCA_CLI_COMMAND:-orca}" plugin validate plugins/pirten-dashboard --json
-"${ORCA_CLI_COMMAND:-orca}" plugin test plugins/pirten-dashboard --json
-"${ORCA_CLI_COMMAND:-orca}" plugin check plugins/pirten-dashboard --json
+"${ORCA_CLI_COMMAND:-orca}" plugin validate . --json
+"${ORCA_CLI_COMMAND:-orca}" plugin test . --json
+"${ORCA_CLI_COMMAND:-orca}" plugin check . --json
 ```
 
 在有 Orca 桌面窗口且窗口已隐藏或最小化的环境中，可以用合成数据截图。
 
 ```sh
-"${ORCA_CLI_COMMAND:-orca}" plugin shot plugins/pirten-dashboard --scenario populated --json
+"${ORCA_CLI_COMMAND:-orca}" plugin shot . --scenario populated --json
 ```

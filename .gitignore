@@ -5,7 +5,6 @@ local-config/
 .env
 .env.*
 !.env.example
-
 # Local development notes
 /AGENTS.md
 /CLAUDE.md
@@ -25,3 +24,5 @@ local-config/
 .idea/
 .DS_Store
 Thumbs.db
+node_modules/
+.orca/
