@@ -30,13 +30,15 @@ async function findPython(signal: AbortSignal): Promise<string | undefined> {
 
 export type LocalServer = {
   origin: string
+  bindHost: string
   headers: Record<string, string>
   running: () => boolean
   stop: () => Promise<void>
 }
 
 export async function startLocalServer(
-  origin: string, port: string, credentials: string | null, lifetime: AbortSignal
+  origin: string, port: string, credentials: string | null, lifetime: AbortSignal,
+  bindHost = '127.0.0.1'
 ): Promise<LocalServer | undefined> {
   const signal = AbortSignal.any([lifetime, AbortSignal.timeout(10_000)])
   const python = await findPython(signal)
@@ -47,7 +49,7 @@ export async function startLocalServer(
   const child = spawn(python, ['-I', '-X', 'utf8', script], {
     env: {
       ...process.env,
-      DASH_HOST: '127.0.0.1',
+      DASH_HOST: bindHost,
       DASH_PORT: port,
       DASH_WORKER_KEY: key,
       DASH_CREDENTIALS: credentials ?? 'null',
@@ -81,7 +83,7 @@ export async function startLocalServer(
         const health = await response.json()
         if (running && child.pid !== undefined && response.ok && health?.pid === child.pid) {
           ready = true
-          return { origin, headers, running: () => running, stop }
+          return { origin, bindHost, headers, running: () => running, stop }
         }
       } catch {
         // The port is usually closed until Python has finished importing.

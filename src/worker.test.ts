@@ -1,11 +1,17 @@
 import { once } from 'node:events'
+import { execFile } from 'node:child_process'
 import { createServer, type RequestListener } from 'node:http'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { ADDRESS_KEY, DEFAULT_ADDRESS } from './address'
+import { networkInterfaces } from 'node:os'
+import { promisify } from 'node:util'
+import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
+import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import { openCredentials } from './credentials'
 import { toSnapshot } from './dashboard'
 import { apiFixture, fixtureOnly, snapshotFixture } from './test-fixture'
+import * as panel from './panel'
 import * as main from './worker'
+
+const exec = promisify(execFile)
 
 test('keeps only dashboard fields, sorts reason counts and normalizes timestamps', () => {
   const snapshot = toSnapshot(apiFixture)
@@ -169,6 +175,83 @@ test('launches the bundled Python on an unused IPv4 loopback port and cleans it 
     await worker.deactivate()
     await assert.rejects(fetch(dataUrl))
   } finally {
+    await worker.deactivate()
+    if (inheritedToken !== undefined) process.env.PIRTEN_TOKEN = inheritedToken
+  }
+})
+
+function firstNonLoopbackIPv4(): string | undefined {
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family === 'IPv4' && !entry.internal) return entry.address
+    }
+  }
+}
+
+test('launches on 0.0.0.0, keeps the worker origin on loopback, and protects token writes', async () => {
+  const port = await listen()
+  await port.close()
+  const host = mockHost({ storage: { [ADDRESS_KEY]: port.origin, [BIND_HOST_KEY]: '0.0.0.0' } })
+  const inheritedToken = process.env.PIRTEN_TOKEN
+  delete process.env.PIRTEN_TOKEN
+  const worker = await mountWorker(main, { host })
+  try {
+    assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'need_token' })
+    if (process.platform === 'linux') {
+      const { stdout } = await exec('ss', ['-ltnp'])
+      assert.match(stdout, new RegExp(`0\\.0\\.0\\.0:${new URL(port.origin).port}\\b`))
+    }
+    const networkHost = firstNonLoopbackIPv4() ?? '127.0.0.1'
+    const networkOrigin = `http://${networkHost}:${new URL(port.origin).port}`
+    const response = await fetch(`${networkOrigin}/api/data`)
+    assert.equal(response.status, 200)
+    const payload = await response.json()
+    assert.equal('worker_credentials' in payload, false)
+    const unauthorized = await fetch(`${networkOrigin}/api/token`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'synthetic' })
+    })
+    assert.equal(unauthorized.status, 403)
+    await unauthorized.body?.cancel()
+  } finally {
+    await worker.deactivate()
+    if (inheritedToken !== undefined) process.env.PIRTEN_TOKEN = inheritedToken
+    if (process.platform === 'linux') {
+      const { stdout } = await exec('ss', ['-ltnp'])
+      assert.equal(new RegExp(`0\\.0\\.0\\.0:${new URL(port.origin).port}\\b`).test(stdout), false)
+    }
+  }
+})
+
+test('uses a configured non-loopback IPv4 origin and restarts its owned server when the bind host changes', async () => {
+  const bindHost = firstNonLoopbackIPv4()
+  if (!bindHost) return
+  const port = await listen()
+  await port.close()
+  const host = mockHost({ storage: { [ADDRESS_KEY]: port.origin, [BIND_HOST_KEY]: bindHost } })
+  const inheritedToken = process.env.PIRTEN_TOKEN
+  delete process.env.PIRTEN_TOKEN
+  const worker = await mountWorker(main, { host })
+  const originalFetch = globalThis.fetch
+  const healthPids: number[] = []
+  globalThis.fetch = async (url, init) => {
+    const response = await originalFetch(url, init)
+    if (String(url).endsWith('/api/health')) {
+      const body = await response.clone().json() as { pid?: number }
+      if (typeof body.pid === 'number') healthPids.push(body.pid)
+    }
+    return response
+  }
+  let view: Awaited<ReturnType<typeof mount>> | undefined
+  try {
+    view = await mount(panel, { host })
+    await view.toggle({ type: 'Collapsible', label: '看板地址' })
+    await view.type({ label: '本地服务监听地址' }, '0.0.0.0', { replace: true })
+    await view.press({ text: '保存监听地址' })
+    assert.ok(healthPids.length >= 2)
+    assert.notEqual(healthPids[0], healthPids.at(-1))
+  } finally {
+    await view?.unmount()
+    globalThis.fetch = originalFetch
     await worker.deactivate()
     if (inheritedToken !== undefined) process.env.PIRTEN_TOKEN = inheritedToken
   }

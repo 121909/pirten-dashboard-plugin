@@ -3,7 +3,9 @@ import {
   plugin, Progress, read, RelativeTime, Row, Separator, set, Spinner, Stack, Switch, Text,
   storage, type PanelContext, type Tone
 } from 'orca'
-import { ADDRESS_KEY, DEFAULT_ADDRESS, parseAddress } from './address'
+import {
+  ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost
+} from './address'
 import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 
 const snapshot = atom<DashboardSnapshot | null>(null)
@@ -14,6 +16,7 @@ const refreshIntervalSeconds = 30
 const needsToken = atom(false)
 const address = atom(DEFAULT_ADDRESS)
 const addressDraft = atom(DEFAULT_ADDRESS)
+const bindHostDraft = atom(DEFAULT_BIND_HOST)
 const hasTokenDraft = atom(false)
 const tokenInputKey = atom(0)
 let tokenDraft = ''
@@ -110,6 +113,20 @@ function saveAddress(): Promise<void> {
   })
 }
 
+function saveBindHost(): Promise<void> {
+  return run('无法保存监听地址，请重试。', async signal => {
+    const next = parseBindHost(read(bindHostDraft))
+    if (!next) {
+      set(error, '请输入合法的 IPv4 地址或 localhost，例如 127.0.0.1。')
+      return
+    }
+    await storage.set(BIND_HOST_KEY, next)
+    if (signal.aborted) return
+    set(bindHostDraft, next)
+    await readSnapshot(signal)
+  })
+}
+
 function saveToken(): Promise<void> {
   return run('无法保存 Token，请重试。', async signal => {
     const token = tokenDraft
@@ -127,10 +144,15 @@ function saveToken(): Promise<void> {
 export function setup({ signal, visible }: PanelContext): () => void {
   panelSignal = signal
   void run('无法读取 Pirten 看板，请重试。', async () => {
-    const saved = parseAddress(await storage.get(ADDRESS_KEY))?.origin ?? DEFAULT_ADDRESS
+    const [savedAddress, savedBindHost] = await Promise.all([
+      storage.get(ADDRESS_KEY), storage.get(BIND_HOST_KEY)
+    ])
+    const saved = parseAddress(savedAddress)?.origin ?? DEFAULT_ADDRESS
+    const savedHost = parseBindHost(savedBindHost) ?? DEFAULT_BIND_HOST
     if (signal.aborted) return
     set(address, saved)
     set(addressDraft, saved)
+    set(bindHostDraft, savedHost)
     await readSnapshot(signal)
   })
   const timer = setInterval(() => {
@@ -216,6 +238,13 @@ function RecordRow({ entry }: { entry: RecentRecord }) {
   )
 }
 
+function bindHostHint(value: string): string | null {
+  const host = parseBindHost(value)
+  if (!host || host === DEFAULT_BIND_HOST) return null
+  const suffix = host === '0.0.0.0' ? '可通过本机局域网 IP 加端口访问。' : ''
+  return `非回环监听会允许局域网其他设备读取看板（修改 Token 仍需插件密钥）。${suffix}`
+}
+
 export default function Panel() {
   const value = read(snapshot)
   const busy = read(loading)
@@ -250,6 +279,9 @@ export default function Panel() {
         <Stack gap="sm">
           <Input label="看板基础地址" value={read(addressDraft)} disabled={busy} maxLength={2048} onChange={value => set(addressDraft, value)} />
           <Button size="sm" variant="outline" disabled={busy} onPress={saveAddress}>保存地址</Button>
+          <Input label="本地服务监听地址" value={read(bindHostDraft)} disabled={busy} maxLength={255} onChange={value => set(bindHostDraft, value)} />
+          <Button size="sm" variant="outline" disabled={busy} onPress={saveBindHost}>保存监听地址</Button>
+          {bindHostHint(read(bindHostDraft)) && <Text muted size="xs">{bindHostHint(read(bindHostDraft))}</Text>}
         </Stack>
       </Collapsible>
       {message && (
