@@ -6,12 +6,52 @@ import { promisify } from 'node:util'
 import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import { openCredentials } from './credentials'
-import { toSnapshot } from './dashboard'
-import { apiFixture, fixtureOnly, snapshotFixture } from './test-fixture'
+import { toGatewayReply, toSnapshot } from './dashboard'
+import { apiFixture, fixtureOnly, gatewayFixture, snapshotFixture } from './test-fixture'
 import * as panel from './panel'
 import * as main from './worker'
 
 const exec = promisify(execFile)
+
+test('reads gateway via configured dashboard GET, strips sensitive fields and keeps failures private', async () => {
+  const originalFetch = globalThis.fetch
+  const address = 'https://remote.example:8765'
+  const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: address } }) })
+  const marker = `sk-${fixtureOnly}`
+  const calls: string[] = []
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push(`${init?.method} ${url}`)
+      assert.equal(init?.credentials, 'omit')
+      assert.equal(init?.redirect, 'error')
+      assert.equal(init?.body, undefined)
+      assert.ok(init?.signal)
+      return Response.json({ ...gatewayFixture,
+        accounts: [null, ...gatewayFixture.accounts, { name: `test ${marker}`, password: fixtureOnly }],
+        keys: [{ ...gatewayFixture.keys[0], label: marker, allowedModels: [marker], usageLimit: { [marker]: 42 } }],
+        modelsByProvider: { [marker]: [marker] }, polling: { state: 'paused', reason: marker }
+      })
+    }
+    const result = await worker.request('dashboard.gateway')
+    assert.deepEqual(calls, [`GET ${address}/api/gateway`])
+    assert.equal(result.snapshot?.accounts.length, 3)
+    assert.equal(result.snapshot?.keys[0].label, 'Key #1')
+    assert.equal(result.snapshot?.fetchedAt, gatewayFixture.fetched_at * 1000)
+    assert.equal(JSON.stringify(result).includes(fixtureOnly), false)
+    for (const status of [401, 403, 429, 503]) {
+      globalThis.fetch = async () => Response.json({ need_token: true, error: marker }, { status })
+      assert.deepEqual(await worker.request('dashboard.gateway'), toGatewayReply(null, status))
+    }
+    globalThis.fetch = async () => { throw new DOMException(marker, 'TimeoutError') }
+    assert.deepEqual(await worker.request('dashboard.gateway'), { snapshot: null, pause: { reason: 'unreachable', resumeAt: null } })
+    globalThis.fetch = async () => new Response(marker)
+    assert.deepEqual(await worker.request('dashboard.gateway'), toGatewayReply(null))
+    assert.deepEqual(worker.logs, [])
+  } finally {
+    globalThis.fetch = originalFetch
+    await worker.deactivate()
+  }
+})
 
 test('keeps only dashboard fields, sorts reason counts and normalizes timestamps', () => {
   const snapshot = toSnapshot(apiFixture)
@@ -315,8 +355,17 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
   const worker = await mountWorker(main, { host })
   const originalFetch = globalThis.fetch
   const healthPids: number[] = []
+  const gatewayOrigins: string[] = []
+  let serviceOptions: RequestInit | undefined
   globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/api/gateway')) {
+      if (init?.method === 'GET' && init.headers && init.headers === serviceOptions?.headers) {
+        gatewayOrigins.push(new URL(String(url)).origin)
+      }
+      return Response.json(gatewayFixture)
+    }
     const response = await originalFetch(url, init)
+    if (String(url).endsWith('/api/data')) serviceOptions = init
     if (String(url).endsWith('/api/health')) {
       const body = await response.clone().json() as { pid?: number }
       if (typeof body.pid === 'number') healthPids.push(body.pid)
@@ -331,6 +380,7 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
     await view.press({ text: '保存监听地址' })
     assert.ok(healthPids.length >= 2)
     assert.notEqual(healthPids[0], healthPids.at(-1))
+    assert.deepEqual(gatewayOrigins, [port.origin.replace('127.0.0.1', bindHost), port.origin])
   } finally {
     await view?.unmount()
     globalThis.fetch = originalFetch

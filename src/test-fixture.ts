@@ -2,6 +2,33 @@ import type { DashboardSnapshot } from './protocol'
 
 export const fixtureOnly = 'synthetic-test-marker'
 
+export const gatewayFixture = {
+  ok: true, cached: false, fetched_at: 1_768_917_600, usableKeyCount: 3,
+  polling: { state: 'active' },
+  accounts: [{
+    id: 'first', name: '东区一号', provider: 'example', channel: 'direct', priority: 0,
+    enabled: true, available: true, allowRouteSkip: false, maxRpm: 30, maxConcurrent: 2,
+    rpmWaitSeconds: 4, lowBalance: { mode: 'warn', threshold: 2.5 }, expiresAt: 1_800_000_000,
+    limiters: [{ type: 'rpm', action: 'wait', threshold: 30, reset: '1m' }],
+    limiterGroups: [{ target: 'account', action: 'skip', enabled: false,
+      conditions: [{ metric: 'requests', comparison: '>=', threshold: 80, window: '1h', models: ['gpt-6.3-astra'] }] }],
+    rateLimits: [{ model: 'gpt-6.2-sol', status: 429, kind: 'quota_exceeded', scope: 'model',
+      at: 1_768_917_599, resetAt: 1_768_917_660, state: 'active', guessed: true }]
+  }, { id: 'second', name: '西区二号', provider: 'example', enabled: false, available: false }],
+  gptModels: [
+    { model: 'gpt-6.3-astra', state: 'candidate', accounts: [{ name: '东区一号', state: 'candidate' }, { name: '西区二号', state: 'unavailable' }] },
+    { model: 'gpt-6.2-sol', state: 'limited', accounts: [{ name: '东区一号', state: 'limited' }] },
+    { model: 'gpt-6.1-sol', state: 'unmapped', accounts: [] }
+  ],
+  modelsByProvider: { example: ['gpt-6.3-astra', 'gpt-6.2-sol'] },
+  keys: [{
+    label: 'Key #2', key: fixtureOnly, inFlight: 0, maxConcurrent: 4,
+    allowedModels: ['gpt-6.3-astra'], modelListMode: 'allow', allowedProviders: ['example'], providerListMode: 'allow',
+    allowedAccounts: ['first'], accountListMode: 'allow', allowedRoutingGroups: ['daily'], routingGroupListMode: 'deny',
+    usage: { daily: { requests: 7, tokens: 42 } }, usageLimit: { daily: { maxRequests: 80 }, secret: fixtureOnly }
+  }]
+}
+
 export const apiFixture = {
   ok: true,
   fetched_at: 1_768_917_600,

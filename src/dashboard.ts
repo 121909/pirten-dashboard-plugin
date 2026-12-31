@@ -1,4 +1,4 @@
-import type { DashboardSnapshot, RecentRecord } from './protocol'
+import type { DashboardSnapshot, GatewayReply, GatewaySnapshot, RecentRecord } from './protocol'
 
 export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -105,5 +105,133 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
     suspended: bool(standing.suspended),
     reasons: reasons.flatMap(reasonCount).sort((a, b) => b.count - a.count).slice(0, 20),
     recent: recent.slice(0, 30).flatMap(recentRecord)
+  }
+}
+
+const gatewayStates = new Map([
+  ['candidate', '候选'], ['limited', '限流中'], ['unavailable', '不可用'],
+  ['unmapped', '未配置路由'], ['unknown', '状态不明']
+])
+const pauseReasons = new Set([
+  'not_configured', 'unauthorized', 'rate_limited', 'unreachable', 'upstream_error', 'invalid_response'
+])
+const periods = ['daily', 'weekly', 'monthly', 'total']
+const routeFields = [
+  ['模型', 'modelListMode', 'allowedModels'], ['Provider', 'providerListMode', 'allowedProviders'],
+  ['账号', 'accountListMode', 'allowedAccounts'], ['路由组', 'routingGroupListMode', 'allowedRoutingGroups']
+]
+
+function gatewayText(value: unknown): string | null {
+  if (typeof value !== 'string' || /sk-|bearer\s|(?:token|password|api[_-]?key)\s*[:=]/i.test(value)) return null
+  return text(value, 240)
+}
+
+function rows(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.map(object).filter(item => item !== undefined) : []
+}
+
+function names(value: unknown): string[] {
+  return Array.isArray(value) ? value.flatMap(item => gatewayText(item) ?? []) : []
+}
+
+function parts(...values: unknown[]): string {
+  return values.map(value => typeof value === 'number' && Number.isFinite(value) ? value : gatewayText(value))
+    .filter(value => value !== null).join(' · ') || '—'
+}
+
+function gatewayAccount(account: Record<string, unknown>): GatewaySnapshot['accounts'][number] {
+  const balance = object(account.lowBalance)
+  const rules = rows(account.limiters).map(rule => parts(
+    rule.type, rule.action, rule.threshold, rule.reset, rule.enabled === false ? '停用' : null
+  ))
+  for (const group of rows(account.limiterGroups)) {
+    const conditions = rows(group.conditions).map(rule => parts(
+      rule.join, rule.metric, rule.comparison, rule.threshold, rule.window, names(rule.models).join('/')
+    ))
+    rules.push(parts(group.target, group.action, group.enabled === false ? '停用' : null, conditions.join('；')))
+  }
+  return {
+    name: gatewayText(account.name) ?? '—', provider: gatewayText(account.provider) ?? '—',
+    channel: gatewayText(account.channel),
+    priority: typeof account.priority === 'number' && Number.isFinite(account.priority) ? account.priority : null,
+    enabled: bool(account.enabled), available: bool(account.available), allowRouteSkip: bool(account.allowRouteSkip),
+    expiresAt: timestamp(account.expiresAt), maxRpm: count(account.maxRpm),
+    maxConcurrent: count(account.maxConcurrent), rpmWaitSeconds: count(account.rpmWaitSeconds),
+    lowBalance: balance ? parts(balance.mode, balance.threshold)
+      : account.lowBalance === true ? '是' : account.lowBalance === false ? '否' : '—',
+    rules,
+    events: rows(account.rateLimits).map(event => ({
+      detail: parts(event.model, event.status, event.kind, event.code, event.scope,
+        event.state === 'active' ? '限流中' : event.state === 'historical' ? '历史' : '结束时间未知'),
+      at: timestamp(event.at), resetAt: timestamp(event.resetAt), guessed: event.guessed === true
+    }))
+  }
+}
+
+function usageLimit(value: unknown): string {
+  if (count(value) !== null) return String(value)
+  const limits = object(value)
+  if (!limits) return '—'
+  const result: string[] = []
+  for (const period of ['', ...periods, 'limits']) {
+    const group = period ? object(limits[period]) : limits
+    for (const [field, amount] of Object.entries(group ?? {})) {
+      if (/^(?:requests|tokens|(?:max|daily|weekly|monthly|total)(?:Requests|Tokens))$/.test(field) && count(amount) !== null) {
+        result.push(`${period ? period + '.' : ''}${field} ${amount}`)
+      }
+    }
+  }
+  return result.join('、') || '—'
+}
+
+function gatewaySnapshot(data: Record<string, unknown>): GatewaySnapshot {
+  const accountNames = new Map<string, string>()
+  const accounts = rows(data.accounts).map(account => {
+    const id = gatewayText(account.id)
+    const name = gatewayText(account.name)
+    if (id && name) accountNames.set(id, name)
+    return gatewayAccount(account)
+  })
+  return {
+    fetchedAt: timestamp(data.fetched_at), cached: bool(data.cached), usableKeyCount: count(data.usableKeyCount),
+    accounts,
+    models: rows(data.gptModels).map(model => ({
+      model: gatewayText(model.model) ?? '—', state: gatewayStates.get(gatewayText(model.state) ?? '') ?? '—',
+      candidates: rows(model.accounts).map(account => {
+        const name = gatewayText(account.name) ?? gatewayText(account.provider) ?? '—'
+        return `${name}（${gatewayStates.get(gatewayText(account.state) ?? '') ?? '—'}）`
+      }).join('、') || names(model.providers).join('、') || '—'
+    })),
+    providers: Object.entries(object(data.modelsByProvider) ?? {}).map(([provider, models]) =>
+      `${gatewayText(provider) ?? '—'}：${names(models).join('、') || '—'}`),
+    keys: rows(data.keys).map((key, index) => {
+      const usage = object(key.usage)
+      return {
+        label: typeof key.label === 'string' && /^Key #\d+$/.test(key.label) ? key.label : `Key #${index + 1}`,
+        routes: routeFields.map(([label, mode, field]) => {
+          const allowed = names(key[field]).map(item => field === 'allowedAccounts' ? accountNames.get(item) ?? item : item)
+          return `${label} (${gatewayText(key[mode]) ?? '—'})：${allowed.join('、') || '—'}`
+        }),
+        inFlight: count(key.inFlight), maxConcurrent: count(key.maxConcurrent),
+        usage: periods.flatMap(period => {
+          const window = object(usage?.[period])
+          return window ? [`${period}：${count(window.requests) ?? '—'} 请求 / ${count(window.tokens) ?? '—'} tokens`] : []
+        }),
+        limit: usageLimit(key.usageLimit)
+      }
+    })
+  }
+}
+
+export function toGatewayReply(value: unknown, status?: number): GatewayReply {
+  const data = object(value)
+  const snapshot = data?.ok === true ? gatewaySnapshot(data) : null
+  const polling = object(data?.polling)
+  if (snapshot && polling?.state !== 'paused') return { snapshot, pause: null }
+  const reason = gatewayText(polling?.reason)
+  const fallback = status === 401 || status === 403 ? 'unauthorized' : status === 429 ? 'rate_limited' : 'unreachable'
+  return {
+    snapshot,
+    pause: { reason: reason && pauseReasons.has(reason) ? reason : fallback, resumeAt: timestamp(polling?.resume_at) }
   }
 }

@@ -1,13 +1,106 @@
 import { test } from 'node:test'
 import { assert, mockHost, mount } from 'orca/testing'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
+import { toGatewayReply } from './dashboard'
 import * as panel from './panel'
 import type { DashboardReply, DashboardSnapshot } from './protocol'
-import { fixtureOnly, snapshotFixture } from './test-fixture'
+import { fixtureOnly, gatewayFixture, snapshotFixture } from './test-fixture'
 
 const autoRefreshSwitch = { type: 'Switch', label: '自动刷新 (30s)' }
 const recentRecords = { type: 'Collapsible', label: '最近记录' }
 const refreshIntervalMs = 30_000
+
+test('shows gateway limits, model candidates and anonymous routes without expanding any section', async () => {
+  const host = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
+    'dashboard.gateway': () => toGatewayReply(gatewayFixture)
+  } })
+  const view = await mount(panel, { host })
+  try {
+    for (const text of [
+      'agent2api 网关 · 路由与限流', '上游账号与限流', '模型路由与可用 Key',
+      'gpt-6.3-astra', '有候选账号', '东区一号（候选）、西区二号（不可用）', 'gpt-6.2-sol', '东区一号（限流中）',
+      'gpt-6.1-sol', '未配置路由', /可用 Key 3/, /通道 direct · 优先级 0/, /可用 否/,
+      'RPM 30 · 并发 2 · 排队 4 秒', 'RPM — · 并发 — · 排队 — 秒', /低余额 warn · 2.5/,
+      /rpm · wait · 30 · 1m/, /account · skip · 停用 · requests · >= · 80 · 1h/,
+      /429 · quota_exceeded · model · 限流中/, /（估计）/, 'example：gpt-6.3-astra、gpt-6.2-sol',
+      'Key #2 · 在途 / 并发 0 / 4', '模型 (allow)：gpt-6.3-astra', 'Provider (allow)：example',
+      '账号 (allow)：东区一号', '路由组 (deny)：daily', /daily：7 请求 \/ 42 tokens/, /daily.maxRequests 80/
+    ]) assert.ok(view.find({ text }), String(text))
+    const tree = JSON.stringify(view.tree())
+    assert.equal(/额度状态|账号挡位|sk-/i.test(tree) || tree.includes(fixtureOnly), false)
+    assert.ok(tree.indexOf('今日消费') < tree.indexOf('agent2api') && tree.indexOf('agent2api') < tree.indexOf('最近记录'))
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('honors gateway pauses while dashboard refreshes and recovers without losing cached routes', async ({ mock }) => {
+  mock.timers.enable({ apis: ['Date', 'setInterval'], now: 1_768_917_600_000 })
+  let reads = 0
+  let gatewayReads = 0
+  const resume = Date.now() / 1000 + 90
+  const host = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: { ...snapshotFixture, passRate: ++reads } }),
+    'dashboard.gateway': () => {
+      gatewayReads++
+      if (gatewayReads === 1) return toGatewayReply({
+        ...gatewayFixture, cached: true, polling: { state: 'paused', reason: 'rate_limited', resume_at: resume }
+      })
+      if (gatewayReads === 2) throw new Error(fixtureOnly)
+      return toGatewayReply(gatewayFixture)
+    }
+  } })
+  const view = await mount(panel, { host })
+  try {
+    assert.ok(view.find({ text: /429.*退避至.*上次成功快照/ }))
+    assert.ok(view.find({ text: /缓存 是/ }))
+    await view.press({ text: '刷新' })
+    mock.timers.tick(60_000)
+    await view.settled()
+    assert.equal(gatewayReads, 1)
+    assert.ok(reads >= 3)
+    mock.timers.tick(30_000)
+    await view.settled()
+    assert.ok(view.find({ text: /暂不可用.*退避至/ }))
+    assert.ok(view.find({ text: '东区一号（限流中）' }))
+    assert.equal(JSON.stringify(view.tree()).includes(fixtureOnly), false)
+    await view.press({ text: '刷新' })
+    assert.equal(gatewayReads, 2)
+    mock.timers.tick(60_000)
+    await view.settled()
+    assert.equal(gatewayReads, 3)
+    assert.equal(view.find({ text: /退避至/ }), null)
+    assert.ok(view.find({ text: /缓存 否/ }))
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('gateway authentication failure does not block records or persist across address changes', async () => {
+  let reads = 0
+  const host = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
+    'dashboard.gateway': () => ++reads === 1 ? toGatewayReply(null, 401) : toGatewayReply(gatewayFixture)
+  } })
+  const view = await mount(panel, { host })
+  try {
+    assert.ok(view.find({ text: /401\/403.*退避至/ }))
+    await view.toggle(recentRecords)
+    assert.ok(view.find({ text: '采纳 不予采用' }))
+    await view.press({ text: '刷新' })
+    assert.equal(reads, 1)
+    await view.toggle({ type: 'Collapsible', label: '看板地址' })
+    await view.type({ label: '看板基础地址' }, 'https://new.example', { replace: true })
+    await view.press({ text: '保存地址' })
+    assert.ok(view.find({ text: 'gpt-6.3-astra' }))
+    assert.equal(view.find({ text: /退避至/ }), null)
+  } finally {
+    await view.unmount()
+  }
+})
 
 test('shows today’s spending and opens recent records only when requested', async () => {
   let next = snapshotFixture

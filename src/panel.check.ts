@@ -1,10 +1,14 @@
 import { defineCheck } from 'orca/testing'
 import { ADDRESS_KEY } from './address'
-import { snapshotFixture } from './test-fixture'
+import { toGatewayReply } from './dashboard'
+import { gatewayFixture, snapshotFixture } from './test-fixture'
+
+const gateway = () => toGatewayReply(gatewayFixture)
 
 export default defineCheck({
   populated: {
     requests: {
+      'dashboard.gateway': gateway,
       'dashboard.read': () => ({
         ok: true,
         snapshot: { ...snapshotFixture, fetchedAt: Date.now() - 45_000 }
@@ -14,6 +18,7 @@ export default defineCheck({
   covered: {
     storage: { autoRefresh: false },
     requests: {
+      'dashboard.gateway': gateway,
       'dashboard.read': () => ({
         ok: true,
         snapshot: {
@@ -30,6 +35,7 @@ export default defineCheck({
   pending: {
     storage: { autoRefresh: false },
     requests: {
+      'dashboard.gateway': gateway,
       'dashboard.read': () => ({
         ok: true,
         snapshot: {
@@ -46,6 +52,7 @@ export default defineCheck({
   suspended: {
     storage: { autoRefresh: false },
     requests: {
+      'dashboard.gateway': () => toGatewayReply(null, 429),
       'dashboard.read': () => ({
         ok: true,
         snapshot: { ...snapshotFixture, cached: true, suspended: true, reasons: [], recent: [] }
@@ -53,13 +60,13 @@ export default defineCheck({
     }
   },
   unavailable: {
-    requests: { 'dashboard.read': () => ({ ok: false, error: 'unavailable' }) }
+    requests: { 'dashboard.read': () => ({ ok: false, error: 'unavailable' }), 'dashboard.gateway': () => toGatewayReply(null) }
   },
   needToken: {
-    requests: { 'dashboard.read': () => ({ ok: false, error: 'need_token' }) }
+    requests: { 'dashboard.read': () => ({ ok: false, error: 'need_token' }), 'dashboard.gateway': gateway }
   },
   remoteNeedToken: {
     storage: { [ADDRESS_KEY]: 'https://remote.example' },
-    requests: { 'dashboard.read': () => ({ ok: false, error: 'need_token' }) }
+    requests: { 'dashboard.read': () => ({ ok: false, error: 'need_token' }), 'dashboard.gateway': gateway }
   }
 })
