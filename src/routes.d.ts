@@ -3,6 +3,7 @@ export type RouteGraph = {
   columns: RouteNode[][]
   edges: { from: string; to: string; active: boolean; state: string; noteIndices: number[] }[]
   notes: string[]
+  summary: string[]
 }
 export const orderKey: string
 export function escapeHtml(value: unknown): string

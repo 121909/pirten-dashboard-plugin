@@ -103,11 +103,14 @@ test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked
   const graph = dashboard.get('gatewayGraph');
   const rendered = dashboard.get('gateway').outerHTML;
   for (const { name } of data.accounts.slice(1)) assert.ok(!rendered.includes(name));
-  for (const label of ['abcd', 'uvw***', '123***', 'abcdef***', '😀你好***', 'custom-example', 'Key #1 在途 1，不限模型']) assert.ok(rendered.includes(label), label);
+  for (const label of ['abcd', 'uvw***', '123***', 'abcdef***', '😀你好***', 'custom-example', 'Key #1 在途 1（未限定模型，无法定位到具体路由）']) assert.ok(rendered.includes(label), label);
   assert.equal(dashboard.get('gatewayAccountRows').querySelectorAll('details').length, 2);
   assert.match(rendered, /custom\*\*\* · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/);
   assert.equal(graph.querySelectorAll('path.route-edge').length, 9);
-  assert.equal(graph.querySelectorAll('path.flow').length, 7);
+  assert.equal(graph.querySelectorAll('path.flow').length, 0);
+  assert.ok(rendered.indexOf('在途汇总：Key #1 在途 1') < rendered.indexOf('<svg'));
+  assert.ok(graph.querySelector('.inflight-summary').textContent.includes('Key #1 在途 1（未限定模型，无法定位到具体路由）'));
+  assert.ok(graph.textContent.includes('当前无可按范围定位的在途请求'));
   const style = graph.querySelector('style').textContent;
   assert.match(style, /\.route-edge \{[^}]*stroke:var\(--line\);stroke-width:1\.2/);
   assert.doesNotMatch(style, /(?:\.route-edge|\.unavailable rect) \{[^}]*(dash|animation)/);
@@ -115,14 +118,15 @@ test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked
   assert.match(style, /prefers-reduced-motion:no-preference\) \{\s*\.route-map \.flow \{animation:route-flow/);
   assert.match(style, /@keyframes route-flow .*stroke-dashoffset:-/);
   assert.match(style, /\.unavailable rect \{fill:color-mix/);
-  for (const label of ['实线 = 参与本路由', '蓝色流动 = 有请求在途', '可用', '低余额', '429 冷却', '不可用', '未知', '按 Key 允许范围推断，并非实际命中']) assert.ok(graph.textContent.includes(label));
+  for (const label of ['实线 = 参与本路由', '蓝色流动 = 有请求在途（仅限定范围推断）', '可用', '低余额', '429 冷却', '不可用', '未知', '在途仅按限定范围 Key 的允许名单推断，并非实际命中']) assert.ok(graph.textContent.includes(label));
   for (const edge of graph.querySelectorAll('path.route-edge')) {
     const active = edge.classList.contains('flow');
+    assert.equal(active, false);
     const marker = active ? 'flow-arrow' : 'route-arrow';
     assert.ok(graph.querySelector(`marker#${marker} polygon`));
     assert.equal(edge.getAttribute('marker-end'), `url(#${marker})`);
-    assert.match(edge.querySelector('title').textContent, active ? / → .*有请求在途.*Key #1 在途 1，不限模型$/ : / → .*未推断到在途请求$/);
-    if (!active) assert.doesNotMatch(edge.outerHTML, /dash|animation|flow/);
+    assert.match(edge.querySelector('title').textContent, / → .*未推断到在途请求$/);
+    assert.doesNotMatch(edge.outerHTML, /dash|animation|flow/);
   }
   const accounts = graph.querySelectorAll('[data-node^="a-"]');
   ['candidate', 'low', 'limited', 'candidate', 'unavailable'].forEach((state, index) => assert.ok(accounts[index].classList.contains(state)));
@@ -136,7 +140,8 @@ test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked
   assert.equal(flows[0].dataset.from, graph.querySelector('[data-node^="m-"]').dataset.node);
   assert.equal(flows[0].dataset.to, flows[1].dataset.from);
   assert.equal(flows[1].dataset.to, accounts[1].dataset.node);
-  assert.match(flows[1].textContent, /custom-example → uvw\*\*\* .*Key #1 在途 1，按模型名单/);
+  assert.match(flows[1].textContent, /custom-example → uvw\*\*\* .*Key #1 在途 1，限定模型、Provider、账号、路由组/);
+  assert.equal(scoped.get('gatewayGraph').querySelector('.inflight-summary'), null);
   key.routingGroupListMode = 'deny';
   assert.ok(!routes.buildGraph(data).edges.some(edge => edge.active));
   data.accounts[1].routingGroups = null;
@@ -145,18 +150,58 @@ test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked
   const idle = page([data]);
   await tick();
   assert.equal(idle.get('gatewayGraph').querySelectorAll('path.flow').length, 0);
+  assert.equal(idle.get('gatewayGraph').querySelector('.inflight-summary'), null);
+  assert.ok(idle.get('gatewayGraph').textContent.includes('当前无在途请求'));
 });
 
-test('edge tooltips deduplicate keys and exclude out-of-scope keys', async () => {
+test('unscoped in-flight keys only show a summary; scoped keys highlight matching paths; idle shows neither', async () => {
+  const unscopedData = graphData();
+  const unscoped = page([unscopedData]);
+  await tick();
+  const graph = unscoped.get('gatewayGraph');
+  assert.equal(graph.querySelectorAll('path.flow').length, 0);
+  assert.equal(graph.querySelectorAll('path.route-edge').length, 9);
+  assert.match(graph.querySelector('.inflight-summary').textContent, /Key #1 在途 1（未限定模型，无法定位到具体路由）/);
+  assert.ok(graph.innerHTML.indexOf('inflight-summary') < graph.innerHTML.indexOf('<svg'));
+  assert.deepEqual(routes.buildGraph(unscopedData).summary, ['Key #1 在途 1（未限定模型，无法定位到具体路由）']);
+
+  const scopedData = graphData();
+  Object.assign(scopedData.keys[0], {
+    allowedModels: ['gpt-6.2-sol'], modelListMode: 'allow',
+    allowedProviders: ['custom-example'], providerListMode: 'allow',
+    allowedAccounts: ['row-1'], accountListMode: 'allow'
+  });
+  const scoped = page([scopedData]);
+  await tick();
+  const scopedGraph = scoped.get('gatewayGraph');
+  assert.equal(scopedGraph.querySelector('.inflight-summary'), null);
+  const flows = Array.from(scopedGraph.querySelectorAll('path.flow'));
+  assert.equal(flows.length, 2);
+  assert.match(flows[0].querySelector('title').textContent, /gpt-6\.2-sol → custom-example .*限定模型、Provider、账号/);
+  assert.match(flows[1].querySelector('title').textContent, /custom-example → uvw\*\*\* .*限定模型、Provider、账号/);
+  assert.deepEqual(routes.buildGraph(scopedData).summary, []);
+
+  const idleData = graphData();
+  idleData.keys[0].inFlight = 0;
+  const idle = page([idleData]);
+  await tick();
+  assert.equal(idle.get('gatewayGraph').querySelectorAll('path.flow').length, 0);
+  assert.equal(idle.get('gatewayGraph').querySelector('.inflight-summary'), null);
+  assert.deepEqual(routes.buildGraph(idleData).summary, []);
+});
+
+test('edge tooltips deduplicate scoped keys and exclude unscoped in-flight keys', async () => {
   const data = graphData();
   data.keys.push({ ...data.keys[0], label: 'Key #2', allowedAccounts: ['row-1'] });
   const dashboard = page([data]);
   await tick();
   const graph = dashboard.get('gatewayGraph');
   const titles = Array.from(graph.querySelectorAll('path.flow title'), title => title.textContent);
+  assert.equal(titles.length, 3);
   assert.equal(titles.filter(title => title.includes('Key #2')).length, 3);
-  for (const title of titles) assert.equal(title.match(/Key #1/g).length, 1);
+  for (const title of titles) assert.equal(title.includes('Key #1'), false);
   assert.ok(titles.some(title => title.includes('→ uvw***') && title.includes('Key #2')));
+  assert.match(graph.querySelector('.inflight-summary').textContent, /Key #1 在途 1（未限定模型，无法定位到具体路由）/);
 });
 
 test('pointer sorting follows the drag, persists only IDs, confines accounts and resets', async () => {

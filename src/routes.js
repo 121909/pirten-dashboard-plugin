@@ -24,6 +24,18 @@ function nodeId(column, ref) {
   return `${column}-${(hash >>> 0).toString(36)}`
 }
 
+const scopeTypes = ['Model', 'Provider', 'Account', 'RoutingGroup']
+const scopeLabels = { Model: '模型', Provider: 'Provider', Account: '账号', RoutingGroup: '路由组' }
+
+function scopedKey(key) {
+  return scopeTypes.some(type => list(key[`allowed${type}s`]).length)
+}
+
+function scopeText(key) {
+  const limited = scopeTypes.filter(type => list(key[`allowed${type}s`]).length)
+  return limited.length ? `限定${limited.map(type => scopeLabels[type]).join('、')}` : '不限范围'
+}
+
 function permits(key, type, values) {
   const allowed = list(key[`allowed${type}s`])
   if (!allowed.length) return true
@@ -35,7 +47,11 @@ function permits(key, type, values) {
 export function buildGraph(data, text = value => typeof value === 'string' && value || null) {
   const accounts = rows(data.accounts)
   const models = rows(data.gptModels)
-  const keys = rows(data.keys).filter(key => Number.isSafeInteger(key.inFlight) && key.inFlight > 0)
+  const inFlight = rows(data.keys).filter(key => Number.isSafeInteger(key.inFlight) && key.inFlight > 0)
+  // 只有设置了名单的 Key 才能把在途请求定位到具体路径；不限范围的 Key 仅显示汇总提示。
+  const keys = inFlight.filter(scopedKey)
+  const labelOf = key => /^Key #\d+$/.test(key.label) ? key.label : 'Key'
+  const located = new Set()
   const mapping = new Map()
   const addProvider = name => {
     if (!mapping.has(name)) mapping.set(name, new Set())
@@ -104,6 +120,7 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
           }
           edge.matches.add(index)
           matches.add(index)
+          located.add(index)
         }
       }
     }
@@ -118,11 +135,15 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
     model.state = matching.length ? best(matching.map(edge => edge.state)) : 'unavailable'
   }
   const notes = keys.map(key => {
-    const label = /^Key #\d+$/.test(key.label) ? key.label : 'Key'
-    const scope = list(key.allowedModels).length ? '按模型名单' : '不限模型'
-    return `${label} 在途 ${key.inFlight}，${scope}${unknownGroups.has(key) ? '（路由组归属未知的路径未高亮）' : ''}`
+    return `${labelOf(key)} 在途 ${key.inFlight}，${scopeText(key)}${unknownGroups.has(key) ? '（路由组归属未知的路径未高亮）' : ''}`
   })
-  return { columns: [left, center, right], edges, notes }
+  const summary = [
+    ...inFlight.filter(key => !scopedKey(key)).map(key =>
+      `${labelOf(key)} 在途 ${key.inFlight}（未限定模型，无法定位到具体路由）`),
+    ...keys.flatMap((key, index) => unknownGroups.has(key) && !located.has(index)
+      ? [`${labelOf(key)} 在途 ${key.inFlight}（路由组归属未知，无法定位到具体路由）`] : [])
+  ]
+  return { columns: [left, center, right], edges, notes, summary }
 }
 
 export function accountGroups(graph, accounts) {
@@ -164,6 +185,7 @@ const graphStyle = `
   }
   @keyframes route-flow {to {stroke-dashoffset:-24}}
   .route-map .scope {color:var(--flow);font-weight:600}
+  .route-map .inflight-summary {color:var(--flow);font-weight:600;margin:2px 0}
 `
 
 export function renderGraph(root, graph, order, save) {
@@ -214,17 +236,19 @@ export function renderGraph(root, graph, order, save) {
       <title>${title}</title><rect x="${-point.width / 2}" y="-17" width="${point.width}" height="34" rx="7"/>
       ${lines.map((line, index) => `<text y="${lines.length === 1 ? 4 : index * 14 - 3}">${escapeHtml(line)}</text>`).join('')}</g>`
   }
+  const summary = list(graph.summary)
   root.innerHTML = `<div class="route-map"><style>${graphStyle}</style>
     <div class="legend">${Object.entries(states).map(([state, label]) => `<span class="${state}">${label}</span>`).join('')}
       <button type="button">恢复默认顺序</button></div>
-    <div class="edge-legend"><span>实线 = 参与本路由</span><span>蓝色流动 = 有请求在途</span></div>
+    <div class="edge-legend"><span>实线 = 参与本路由</span><span>蓝色流动 = 有请求在途（仅限定范围推断）</span></div>
+    ${summary.length ? `<div class="inflight-summary" role="status">在途汇总：${summary.map(escapeHtml).join('；')}</div>` : ''}
     <div class="viewport"><svg viewBox="0 0 398 ${height}" aria-label="模型、Provider 与上游账号路由连线图">
       <defs>${['route', 'flow'].map(type => `<marker id="${type}-arrow" markerUnits="userSpaceOnUse" markerWidth="7" markerHeight="7" refX="0" refY="3.5"><polygon points="0,0 7,3.5 0,7"/></marker>`).join('')}</defs>
       ${['模型', 'Provider', '上游账号'].map((label, index) => `<text x="${centers[index]}" y="17" font-weight="600">${label}</text>`).join('')}
       ${graph.edges.map(edgeSvg).join('')}
       ${nodes.map(nodeSvg).join('')}</svg></div>
-    <div>在途按 Key 允许范围推断，并非实际命中。</div>
-    <div class="scope">${graph.notes.map(escapeHtml).join('；') || '当前无在途请求'}</div>
+    <div>在途仅按限定范围 Key 的允许名单推断，并非实际命中；范围不限的 Key 只显示上方汇总提示，不点亮连线。</div>
+    <div class="scope">${graph.notes.map(escapeHtml).join('；') || (summary.length ? '当前无可按范围定位的在途请求' : '当前无在途请求')}</div>
     <div class="muted">拖动或按 ↑ ↓ 调整列内顺序，账号限同一 Provider 内。</div></div>`
   const svg = root.querySelector('svg')
   const groups = svg.querySelectorAll('.route-node')

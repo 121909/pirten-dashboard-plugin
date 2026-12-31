@@ -46,13 +46,13 @@ test('gateway SVG, grouping, masking, scoped flow and saved order survive reopen
     assert.match(style, /\.flow \{[^}]*stroke:var\(--flow\);stroke-width:3;stroke-dasharray:/)
     assert.match(style, /prefers-reduced-motion:no-preference\) \{\s*\.route-map \.flow \{animation:route-flow/)
     assert.match(style, /@keyframes route-flow .*stroke-dashoffset:-/)
-    for (const label of ['实线 = 参与本路由', '蓝色流动 = 有请求在途', '可用', '低余额', '429 冷却', '不可用', '未知', '按 Key 允许范围推断，并非实际命中']) assert.ok(graph.textContent!.includes(label))
+    for (const label of ['实线 = 参与本路由', '蓝色流动 = 有请求在途（仅限定范围推断）', '可用', '低余额', '429 冷却', '不可用', '未知', '在途仅按限定范围 Key 的允许名单推断，并非实际命中']) assert.ok(graph.textContent!.includes(label))
     graph.querySelectorAll('path.route-edge').forEach(edge => {
       const active = edge.classList.contains('flow')
       const marker = active ? 'flow-arrow' : 'route-arrow'
       assert.ok(graph.querySelector(`marker#${marker} polygon`))
       assert.equal(edge.getAttribute('marker-end'), `url(#${marker})`)
-      assert.match(edge.querySelector('title')!.textContent!, active ? / → .*有请求在途.*Key #2 在途 2，按模型名单$/ : / → .*未推断到在途请求$/)
+      assert.match(edge.querySelector('title')!.textContent!, active ? / → .*有请求在途.*Key #2 在途 2，限定模型、Provider、账号$/ : / → .*未推断到在途请求$/)
       if (!active) assert.equal(/dash|animation|flow/.test(edge.outerHTML), false)
     })
     assert.match(graph.querySelector('path.flow[data-to^="a-"] title')!.textContent!, /example → abc\*\*\*/)
@@ -81,6 +81,64 @@ test('gateway SVG, grouping, masking, scoped flow and saved order survive reopen
     assert.equal(reopened.document.querySelector('[data-node^="a-"]')?.getAttribute('data-node'), first)
   } finally {
     await reopened.unmount()
+  }
+})
+
+test('panel shows only a summary for unscoped in-flight keys and highlights only scoped paths', async () => {
+  const unscoped = {
+    ...gatewayFixture,
+    keys: [{ ...gatewayFixture.keys[0], inFlight: 2, allowedModels: [], allowedProviders: [],
+      allowedAccounts: [], allowedRoutingGroups: [] }]
+  }
+  const host = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
+    'dashboard.gateway': () => toGatewayReply(unscoped)
+  } })
+  const view = await mountFrame(host)
+  try {
+    const graph = view.document.querySelector('#graph')!
+    assert.equal(graph.querySelectorAll('path.flow').length, 0)
+    assert.equal(graph.querySelectorAll('path.route-edge').length, 4)
+    const summary = graph.querySelector('.inflight-summary')!
+    assert.match(summary.textContent!, /Key #2 在途 2（未限定模型，无法定位到具体路由）/)
+    assert.ok(graph.innerHTML.indexOf('inflight-summary') < graph.innerHTML.indexOf('<svg'))
+    assert.ok(graph.textContent!.includes('当前无可按范围定位的在途请求'))
+  } finally {
+    await view.unmount()
+  }
+
+  const scoped = {
+    ...unscoped, keys: [{ ...unscoped.keys[0], allowedRoutingGroups: [], allowedAccounts: ['first'] }]
+  }
+  const scopedHost = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
+    'dashboard.gateway': () => toGatewayReply(scoped)
+  } })
+  const scopedView = await mountFrame(scopedHost)
+  try {
+    const graph = scopedView.document.querySelector('#graph')!
+    assert.equal(graph.querySelector('.inflight-summary'), null)
+    const flows = Array.from(graph.querySelectorAll('path.flow'))
+    assert.equal(flows.length, 2)
+    assert.match(flows[0].querySelector('title')!.textContent!, /gpt-6\.3-astra → example.*限定账号/)
+    assert.match(flows[1].querySelector('title')!.textContent!, /example → 东区一号.*限定账号/)
+  } finally {
+    await scopedView.unmount()
+  }
+
+  const idle = { ...scoped, keys: [{ ...scoped.keys[0], inFlight: 0 }] }
+  const idleHost = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
+    'dashboard.gateway': () => toGatewayReply(idle)
+  } })
+  const idleView = await mountFrame(idleHost)
+  try {
+    const graph = idleView.document.querySelector('#graph')!
+    assert.equal(graph.querySelectorAll('path.flow').length, 0)
+    assert.equal(graph.querySelector('.inflight-summary'), null)
+    assert.ok(graph.textContent!.includes('当前无在途请求'))
+  } finally {
+    await idleView.unmount()
   }
 })
 
