@@ -1,4 +1,4 @@
-import type { DashboardSnapshot, RecentRecord } from './protocol'
+import type { AccountTier, DashboardSnapshot, QuotaNotice, RecentRecord } from './protocol'
 
 export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -14,8 +14,8 @@ function percent(value: unknown): number | null {
   return typeof value === 'number' && value >= 0 && value <= 100 ? value : null
 }
 
-function text(value: unknown): string | null {
-  return typeof value === 'string' ? value.trim().slice(0, 100) || null : null
+function text(value: unknown, limit = 100): string | null {
+  return typeof value === 'string' ? value.trim().slice(0, limit) || null : null
 }
 
 function bool(value: unknown): boolean | null {
@@ -63,6 +63,44 @@ function reasonCount(value: unknown): DashboardSnapshot['reasons'] {
   return label !== null && total !== null ? [{ label, count: total }] : []
 }
 
+function quotaNotice(value: unknown): QuotaNotice | null {
+  const quota = object(value)
+  if (!quota) return null
+  const { state } = quota
+  return {
+    state: state === 'clear' || state === 'triggered' || state === 'historical' || state === 'restricted'
+      ? state : 'unknown',
+    status: text(quota.status, 500),
+    title: text(quota.title, 500),
+    at: timestamp(quota.at),
+    recovery: text(quota.recovery, 500)
+  }
+}
+
+function accountTier(value: unknown): AccountTier | null {
+  const tier = object(value)
+  if (!tier) return null
+  const name = text(tier.name)
+  if (!name) return null
+  const amount = tier.allowance_usd
+  return {
+    name,
+    status: text(tier.status),
+    passRate: percent(tier.pass_rate_pct),
+    passed: count(tier.passed),
+    judged: count(tier.judged),
+    concurrency: count(tier.concurrency),
+    allowance: text(tier.allowance),
+    allowanceUsd: typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? amount : null,
+    compute: text(tier.compute, 500),
+    review: text(tier.review),
+    benefits: Array.isArray(tier.benefits)
+      ? tier.benefits.map(item => text(item)).filter(item => item !== null).slice(0, 10)
+      : [],
+    benefitsLabel: text(tier.benefits_label)
+  }
+}
+
 /** Project the API response onto the fields the sidebar displays. */
 export function toSnapshot(value: unknown): DashboardSnapshot | null {
   const data = object(value)
@@ -93,6 +131,8 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
     concurrencyMax: count(standing.parallel_max) ?? count(summary?.concurrency_max),
     standing: text(summary?.status) ?? text(standing.status),
     suspended: bool(standing.suspended),
+    quotaNotice: quotaNotice(data.quota_notice),
+    accountTier: accountTier(data.account_tier),
     reasons: reasons.flatMap(reasonCount).sort((a, b) => b.count - a.count).slice(0, 20),
     recent: recent.slice(0, 30).flatMap(recentRecord)
   }

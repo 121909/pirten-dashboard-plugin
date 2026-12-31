@@ -17,10 +17,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
+BASE = Path(__file__).resolve().parent
+# The plugin starts this script with Python's isolated mode (-I).
+sys.path.insert(0, str(BASE))
+from account import account_fields
+
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
 HOST = (os.environ.get("DASH_HOST") or "127.0.0.1") if WORKER_KEY else os.environ.get("DASH_HOST", "127.0.0.1")
 PORT = int(os.environ.get("DASH_PORT", "8765"))
-BASE = Path(__file__).resolve().parent
 CRED_FILE = BASE / "credentials.json"
 ORIGIN = "https://free.pirten.com"
 DEFAULT_UA = (
@@ -139,7 +143,7 @@ def get_data(force: bool = False) -> dict:
         msg = (q.get("message") or q.get("error") or f"HTTP {qs}/{ss}")
         return {"ok": False, "error": f"拉取失败: {msg}"}
 
-    payload = {"ok": True, "quality": q, "status": s, "fetched_at": now, "cached": False}
+    payload = {"ok": True, "quality": q, "status": s, "fetched_at": now, "cached": False, **account_fields(q)}
     _cache.update(ts=now, data=payload)
     return payload
 
