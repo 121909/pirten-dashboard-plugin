@@ -117,7 +117,7 @@ function routes(value: GatewaySnapshot, closed: Set<string>) {
   return `<div class="card"><b>模型路由 · 候选账号</b>
     ${value.models.map(model => `<p><b>${esc(model.model)}</b> ${badge(model.state === '候选' ? '有候选账号' : model.state, model.state === '候选' ? 'success' : model.state === '限流中' ? 'warning' : 'neutral')}</p><p>${esc(model.candidates)}</p>`).join('') || '—'}</div>
     <h2>上游账号与限流</h2>
-    ${accountGroups(value.graph, value.accounts).map(group => `<details data-group="${group.id}" ${closed.has(group.id) ? '' : 'open'}><summary>${esc(group.title)}</summary>${group.accounts.map(accountCard).join('')}</details>`).join('') || '—'}
+    ${accountGroups(value.graph, value.accounts).map(group => `<details data-group="${group.id}" ${closed.has(group.id) ? '' : 'open'}><summary title="${esc(group.title)}">${esc(group.title)}</summary>${group.accounts.map(accountCard).join('')}</details>`).join('') || '—'}
     <h2>模型路由与可用 Key</h2>${lines(value.providers)}
     ${value.keys.map(entry => `<div class="card"><b>${esc(entry.label)} · 在途 / 并发 ${entry.inFlight ?? '—'} / ${limit(entry.maxConcurrent)}</b>
     ${lines(entry.routes)}<p class="muted">用量：${esc(entry.usage.join('；') || '—')}</p><small>上限：${esc(entry.limit)}</small></div>`).join('') || '—'}`

@@ -84,6 +84,25 @@ def objects(value):
     return (item for item in value if isinstance(item, dict)) if isinstance(value, list) else ()
 
 
+def referenced_providers(accounts_data, keys_data):
+    ids = {row.get("provider") for row in objects(accounts_data.get("accounts"))
+           if isinstance(row.get("provider"), str) and row["provider"]}
+    mapping = keys_data.get("modelsByProvider") if isinstance(keys_data, dict) else None
+    if isinstance(mapping, dict):
+        ids.update(value for value in mapping if isinstance(value, str) and value)
+    for row in objects(keys_data.get("keys") if isinstance(keys_data, dict) else ()):
+        allowed = row.get("allowedProviders")
+        if isinstance(allowed, list):
+            ids.update(value for value in allowed if isinstance(value, str) and value)
+    return ids
+
+
+def has_provider_labels(keys_data, ids):
+    named = {row.get("id") for row in objects(keys_data.get("providers"))
+             if isinstance(row.get("id"), str) and isinstance(row.get("label"), str) and row["label"]}
+    return ids <= named
+
+
 def number(value):
     return value if type(value) is int or (type(value) is float and math.isfinite(value)) else None
 
@@ -121,7 +140,7 @@ def mask_account(name):
     return name[:6 if len(name) > 11 else 3] + '***'
 
 
-def parse_snapshot(accounts_data, keys_data, secret, now):
+def parse_snapshot(accounts_data, keys_data, secret, now, custom_data=None):
     key_rows = list(objects(keys_data.get("keys")))
     secrets = sorted({secret} | {row["key"] for row in key_rows if isinstance(row.get("key"), str) and row["key"]},
                      key=len, reverse=True)
@@ -209,8 +228,21 @@ def parse_snapshot(accounts_data, keys_data, secret, now):
 
     mapping = keys_data.get("modelsByProvider")
     models_by_provider = {text(provider): strings(models) for provider, models in mapping.items() if text(provider)} if isinstance(mapping, dict) else {}
+
+    def provider_names(custom, referenced):
+        names = {}
+        for data, field in ((keys_data, "label"), (custom, "name")):
+            for row in objects(data.get("providers")) if isinstance(data, dict) else ():
+                provider, label = text(row.get("id")), text(row.get(field))
+                if provider and label:
+                    names.setdefault(provider, label)
+        return {provider: names.get(provider) or provider for provider in sorted(referenced)}
+
+    referenced = ({row["provider"] for row in accounts if row["provider"]} | set(models_by_provider)
+                  | {provider for key in keys for provider in key["allowedProviders"]})
     return {
         "accounts": accounts, "accountNamesMasked": True, "keys": keys, "modelsByProvider": models_by_provider,
+        "providerNames": provider_names(custom_data, referenced),
         "usableKeyCount": number(keys_data.get("usableKeyCount")),
         "gptModels": model_states(accounts, models_by_provider, now),
     }
@@ -276,8 +308,14 @@ class GatewayMonitor:
 
         accounts = gateway_json(self.opener, base, "/api/accounts", secret, self.clock)
         keys = gateway_json(self.opener, base, "/api/keys", secret, self.clock)
+        custom = None
+        try:
+            if not has_provider_labels(keys, referenced_providers(accounts, keys)):
+                custom = gateway_json(self.opener, base, "/api/custom-providers", secret, self.clock)
+        except (GatewayError, OSError, HTTPException, ValueError):
+            custom = None
         now = self.clock()
-        return {**parse_snapshot(accounts, keys, secret, now), "fetched_at": now}
+        return {**parse_snapshot(accounts, keys, secret, now, custom), "fetched_at": now}
 
     def get(self):
         with self.lock:

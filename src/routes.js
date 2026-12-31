@@ -7,6 +7,15 @@ export function maskAccount(value, masked = false) {
   return chars.slice(0, chars.length > 11 ? 6 : 3).join('') + '***'
 }
 
+export function providerLabels(data) {
+  const source = data && typeof data.providerNames === 'object' && !Array.isArray(data.providerNames) ? data.providerNames : {}
+  const labels = new Map()
+  for (const [id, name] of Object.entries(source)) {
+    if (typeof id === 'string' && id && typeof name === 'string' && name.trim()) labels.set(id, name.trim())
+  }
+  return labels
+}
+
 export function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -45,6 +54,8 @@ function permits(key, type, values) {
 }
 
 export function buildGraph(data, text = value => typeof value === 'string' && value || null) {
+  const labels = providerLabels(data)
+  const display = provider => labels.get(provider) ?? provider
   const accounts = rows(data.accounts)
   const models = rows(data.gptModels)
   const inFlight = rows(data.keys).filter(key => Number.isSafeInteger(key.inFlight) && key.inFlight > 0)
@@ -128,7 +139,7 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
     if (names.size) {
       for (const { node, matches } of group) addEdge(id, node.id, node.state, matches)
     }
-    center.push({ id, label: provider, state: best([...incoming.values()].flatMap(edge => edge.states)) })
+    center.push({ id, label: display(provider), state: best([...incoming.values()].flatMap(edge => edge.states)) })
   }
   for (const model of left) {
     const matching = edges.filter(edge => edge.from === model.id)
@@ -151,8 +162,8 @@ export function accountGroups(graph, accounts) {
     const nodes = graph.columns[2].filter(node => node.parent === provider.id)
     if (!nodes.length) return []
     const count = field => nodes.filter(node => node[field]).length
-    const title = `P${index + 1} ${maskAccount(provider.label)} · ${nodes.length} 个账号 · 可用 ${count('available')} · 低余额 ${count('low')} · 冷却 ${count('cooling')}`
-    return [{ id: provider.id, title, accounts: nodes.map(node => accounts[node.index]) }]
+    const title = `P${index + 1} ${provider.label} · ${nodes.length} 个账号 · 可用 ${count('available')} · 低余额 ${count('low')} · 冷却 ${count('cooling')}`
+    return [{ id: provider.id, name: provider.label, title, accounts: nodes.map(node => accounts[node.index]) }]
   })
 }
 
@@ -224,17 +235,27 @@ export function renderGraph(root, graph, order, save) {
     return `<path class="route-edge${edge.active ? ' flow' : ''}" marker-end="url(#${edge.active ? 'flow' : 'route'}-arrow)" data-from="${edge.from}" data-to="${edge.to}" d="${path(edge)}"><title>${title}</title></path>`
   }
   const transform = ({ center, top }) => `translate(${center} ${top})`
+  const fitLabel = value => {
+    const chars = Array.from(value)
+    const width = char => char.codePointAt(0) > 0x2e7f ? 2 : 1
+    if (chars.reduce((sum, char) => sum + width(char), 0) <= 16) return value
+    let used = 0
+    const kept = []
+    for (const char of chars) {
+      const next = width(char)
+      if (used + next > 14) break
+      kept.push(char)
+      used += next
+    }
+    return kept.join('').trimEnd() + '…'
+  }
   const nodeSvg = node => {
     const point = position.get(node.id)
     const label = escapeHtml(node.label)
-    const chars = Array.from(node.label)
-    const lines = point.column === 1 && chars.length > 13
-      ? [chars.slice(0, 12).join(''), chars.length > 24 ? `…${chars.slice(-10).join('')}` : chars.slice(12).join('')]
-      : [node.label]
     const title = `${label} · ${states[node.state]} · 拖动或按上下键排序`
     return `<g class="route-node ${node.state}" data-node="${node.id}" transform="${transform(point)}" tabindex="0" role="button" aria-label="${title}">
       <title>${title}</title><rect x="${-point.width / 2}" y="-17" width="${point.width}" height="34" rx="7"/>
-      ${lines.map((line, index) => `<text y="${lines.length === 1 ? 4 : index * 14 - 3}">${escapeHtml(line)}</text>`).join('')}</g>`
+      <text y="4">${escapeHtml(fitLabel(node.label))}</text></g>`
   }
   const summary = list(graph.summary)
   root.innerHTML = `<div class="route-map"><style>${graphStyle}</style>

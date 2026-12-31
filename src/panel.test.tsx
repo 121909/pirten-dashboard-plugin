@@ -20,6 +20,7 @@ test('gateway SVG, grouping, masking, scoped flow and saved order survive reopen
   }))
   const data = {
     ...gatewayFixture, accounts, modelsByProvider: { example: ['gpt-6.3-astra'], other: ['gpt-6.1-sol'] },
+    providerNames: { example: '示例线路', other: '备用线路' },
     gptModels: [{ model: 'gpt-6.3-astra', accounts: accounts.slice(0, 3), providers: ['example'] }],
     keys: [{ ...gatewayFixture.keys[0], inFlight: 2, allowedRoutingGroups: [], allowedAccounts: ['account-1'] }]
   }
@@ -35,7 +36,9 @@ test('gateway SVG, grouping, masking, scoped flow and saved order survive reopen
     for (const name of ['四个字符', 'abc***', '157***', 'abcdef***']) assert.ok(view.tree().includes(name))
     const doc = view.document
     assert.equal(doc.querySelectorAll('#routes details').length, 2)
-    assert.match(doc.querySelector('#routes summary')!.textContent!, /exa\*\*\* · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/)
+    assert.match(doc.querySelector('#routes summary')!.textContent!, /示例线路 · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/)
+    assert.ok(!doc.querySelector('#routes summary')!.textContent!.includes('exa***'))
+    assert.ok(!doc.querySelector('#graph')!.outerHTML.includes('exa***'))
     assert.equal(doc.querySelectorAll('path.route-edge').length, 6)
     assert.equal(doc.querySelectorAll('path.flow').length, 2)
     const graph = doc.querySelector('#graph')!
@@ -55,7 +58,10 @@ test('gateway SVG, grouping, masking, scoped flow and saved order survive reopen
       assert.match(edge.querySelector('title')!.textContent!, active ? / → .*有请求在途.*Key #2 在途 2，限定模型、Provider、账号$/ : / → .*未推断到在途请求$/)
       if (!active) assert.equal(/dash|animation|flow/.test(edge.outerHTML), false)
     })
-    assert.match(graph.querySelector('path.flow[data-to^="a-"] title')!.textContent!, /example → abc\*\*\*/)
+    assert.match(graph.querySelector('path.flow[data-to^="a-"] title')!.textContent!, /示例线路 → abc\*\*\*/)
+    const providerLabels = Array.from(graph.querySelectorAll('[data-node^="p-"]')).map(node => node.textContent!)
+    assert.ok(providerLabels.some(text => text.includes('示例线路')))
+    assert.ok(providerLabels.some(text => text.includes('备用线路')))
     for (const name of names.slice(1)) assert.equal(graph.outerHTML.includes(name), false)
     const nodes = doc.querySelectorAll<SVGGElement>('[data-node^="a-"]')
     const statuses = ['candidate', 'low', 'limited', 'unavailable']
@@ -120,8 +126,8 @@ test('panel shows only a summary for unscoped in-flight keys and highlights only
     assert.equal(graph.querySelector('.inflight-summary'), null)
     const flows = Array.from(graph.querySelectorAll('path.flow'))
     assert.equal(flows.length, 2)
-    assert.match(flows[0].querySelector('title')!.textContent!, /gpt-6\.3-astra → example.*限定账号/)
-    assert.match(flows[1].querySelector('title')!.textContent!, /example → 东区一号.*限定账号/)
+    assert.match(flows[0].querySelector('title')!.textContent!, /gpt-6\.3-astra → 示例线路.*限定账号/)
+    assert.match(flows[1].querySelector('title')!.textContent!, /示例线路 → 东区一号.*限定账号/)
   } finally {
     await scopedView.unmount()
   }
@@ -155,8 +161,8 @@ test('shows gateway limits, model candidates and anonymous routes without expand
       'gpt-6.1-sol', '未配置路由', /可用 Key 3/, /通道 direct · 优先级 0/, /可用 否/,
       'RPM 30 · 并发 2 · 排队 4 秒', 'RPM — · 并发 — · 排队 — 秒', /低余额 warn · 2.5/,
       /rpm · wait · 30 · 1m/, /account · skip · 停用 · requests · >= · 80 · 1h/,
-      /429 · quota_exceeded · model · 限流中/, /（估计）/, 'example：gpt-6.3-astra、gpt-6.2-sol',
-      'Key #2 · 在途 / 并发 0 / 4', '模型 (allow)：gpt-6.3-astra', 'Provider (allow)：example',
+      /429 · quota_exceeded · model · 限流中/, /（估计）/, '示例线路：gpt-6.3-astra、gpt-6.2-sol',
+      'Key #2 · 在途 / 并发 0 / 4', '模型 (allow)：gpt-6.3-astra', 'Provider (allow)：示例线路',
       '账号 (allow)：东区一号', '路由组 (deny)：daily', /daily：7 请求 \/ 42 tokens/, /daily.maxRequests 80/
     ]) assert.ok(view.find({ text }), String(text))
     const tree = JSON.stringify(view.tree())

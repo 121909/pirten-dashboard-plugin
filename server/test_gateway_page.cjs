@@ -98,14 +98,17 @@ function graphData() {
 
 test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked grouped accounts', async () => {
   const data = graphData();
+  data.providerNames = { 'custom-example': '自定义线路', second: '备用线路' };
   const dashboard = page([data]);
   await tick();
   const graph = dashboard.get('gatewayGraph');
   const rendered = dashboard.get('gateway').outerHTML;
   for (const { name } of data.accounts.slice(1)) assert.ok(!rendered.includes(name));
-  for (const label of ['abcd', 'uvw***', '123***', 'abcdef***', '😀你好***', 'custom-example', 'Key #1 在途 1（未限定模型，无法定位到具体路由）']) assert.ok(rendered.includes(label), label);
+  for (const label of ['abcd', 'uvw***', '123***', 'abcdef***', '😀你好***', '自定义线路', '备用线路', 'Key #1 在途 1（未限定模型，无法定位到具体路由）']) assert.ok(rendered.includes(label), label);
   assert.equal(dashboard.get('gatewayAccountRows').querySelectorAll('details').length, 2);
-  assert.match(rendered, /custom\*\*\* · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/);
+  assert.match(rendered, /自定义线路 · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/);
+  assert.ok(!rendered.includes('custom***'));
+  assert.ok(!rendered.includes('secon***'));
   assert.equal(graph.querySelectorAll('path.route-edge').length, 9);
   assert.equal(graph.querySelectorAll('path.flow').length, 0);
   assert.ok(rendered.indexOf('在途汇总：Key #1 在途 1') < rendered.indexOf('<svg'));
@@ -140,7 +143,7 @@ test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked
   assert.equal(flows[0].dataset.from, graph.querySelector('[data-node^="m-"]').dataset.node);
   assert.equal(flows[0].dataset.to, flows[1].dataset.from);
   assert.equal(flows[1].dataset.to, accounts[1].dataset.node);
-  assert.match(flows[1].textContent, /custom-example → uvw\*\*\* .*Key #1 在途 1，限定模型、Provider、账号、路由组/);
+  assert.match(flows[1].textContent, /自定义线路 → uvw\*\*\* .*Key #1 在途 1，限定模型、Provider、账号、路由组/);
   assert.equal(scoped.get('gatewayGraph').querySelector('.inflight-summary'), null);
   key.routingGroupListMode = 'deny';
   assert.ok(!routes.buildGraph(data).edges.some(edge => edge.active));
@@ -236,4 +239,30 @@ test('pointer sorting follows the drag, persists only IDs, confines accounts and
   graph.querySelector('button').click();
   assert.equal(saved, null);
   assert.equal(graph.querySelector('[data-node^="m-"]').dataset.node, changed[0][0]);
+});
+
+test('provider display names are unmasked, ellipsize long labels with full tooltip and fall back to IDs', async () => {
+  const data = graphData();
+  const longName = '这是一个非常长的自定义线路名称';
+  data.providerNames = { 'custom-example': longName, second: '' };
+  const dashboard = page([data]);
+  await tick();
+  const graph = dashboard.get('gatewayGraph');
+  const rendered = dashboard.get('gateway').outerHTML;
+  assert.ok(!rendered.includes('custom***'));
+  assert.ok(!rendered.includes('secon***'));
+  assert.ok(rendered.includes(longName));
+  const providerNodes = graph.querySelectorAll('[data-node^="p-"]');
+  assert.equal(providerNodes.length, 2);
+  assert.ok(providerNodes[0].textContent.includes('…'));
+  assert.ok(providerNodes[0].querySelector('title').textContent.includes(`${longName} · `));
+  assert.ok(providerNodes[0].getAttribute('aria-label').includes(longName));
+  assert.ok(providerNodes[1].textContent.includes('second'));
+  assert.ok([...graph.querySelectorAll('path.route-edge title')].some(title => title.textContent.includes(`${longName} →`)));
+
+  const fallback = graphData();
+  const missing = page([fallback]);
+  await tick();
+  assert.ok(missing.get('gateway').outerHTML.includes('custom-example · 3 个账号'));
+  assert.ok(missing.get('gateway').outerHTML.includes('second'));
 });

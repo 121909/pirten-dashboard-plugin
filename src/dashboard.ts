@@ -1,5 +1,5 @@
 import type { DashboardSnapshot, GatewayReply, GatewaySnapshot, RecentRecord } from './protocol'
-import { buildGraph, maskAccount } from './routes.js'
+import { buildGraph, maskAccount, providerLabels } from './routes.js'
 
 export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -140,7 +140,7 @@ function parts(...values: unknown[]): string {
     .filter(value => value !== null).join(' · ') || '—'
 }
 
-function gatewayAccount(account: Record<string, unknown>, name: string): GatewaySnapshot['accounts'][number] {
+function gatewayAccount(account: Record<string, unknown>, name: string, providerName: (id: string) => string): GatewaySnapshot['accounts'][number] {
   const balance = object(account.lowBalance)
   const rules = rows(account.limiters).map(rule => parts(
     rule.type, rule.action, rule.threshold, rule.reset, rule.enabled === false ? '停用' : null
@@ -151,8 +151,9 @@ function gatewayAccount(account: Record<string, unknown>, name: string): Gateway
     ))
     rules.push(parts(group.target, group.action, group.enabled === false ? '停用' : null, conditions.join('；')))
   }
+  const provider = gatewayText(account.provider)
   return {
-    name, provider: gatewayText(account.provider) ?? '—',
+    name, provider: provider ? providerName(provider) : '—',
     channel: gatewayText(account.channel),
     priority: typeof account.priority === 'number' && Number.isFinite(account.priority) ? account.priority : null,
     enabled: bool(account.enabled), available: bool(account.available), allowRouteSkip: bool(account.allowRouteSkip),
@@ -187,11 +188,13 @@ function usageLimit(value: unknown): string {
 
 function gatewaySnapshot(data: Record<string, unknown>): GatewaySnapshot {
   const accountNames = new Map<string, string>()
+  const labels = providerLabels(data)
+  const providerName = (id: string) => labels.get(id) ?? id
   const accounts = rows(data.accounts).map(account => {
     const id = gatewayText(account.id)
     const name = maskAccount(gatewayText(account.name), data.accountNamesMasked === true)
     if (id && name) accountNames.set(id, name)
-    return gatewayAccount(account, name)
+    return gatewayAccount(account, name, providerName)
   })
   return {
     fetchedAt: timestamp(data.fetched_at), cached: bool(data.cached), usableKeyCount: count(data.usableKeyCount),
@@ -199,18 +202,22 @@ function gatewaySnapshot(data: Record<string, unknown>): GatewaySnapshot {
     models: rows(data.gptModels).map(model => ({
       model: gatewayText(model.model) ?? '—', state: gatewayStates.get(gatewayText(model.state) ?? '') ?? '—',
       candidates: rows(model.accounts).map(account => {
-        const name = account.name ? maskAccount(gatewayText(account.name), data.accountNamesMasked === true) : gatewayText(account.provider) ?? '—'
+        const provider = gatewayText(account.provider)
+        const name = account.name ? maskAccount(gatewayText(account.name), data.accountNamesMasked === true) : provider ? providerName(provider) : '—'
         return `${name}（${gatewayStates.get(gatewayText(account.state) ?? '') ?? '—'}）`
-      }).join('、') || names(model.providers).join('、') || '—'
+      }).join('、') || names(model.providers).map(providerName).join('、') || '—'
     })),
-    providers: Object.entries(object(data.modelsByProvider) ?? {}).map(([provider, models]) =>
-      `${gatewayText(provider) ?? '—'}：${names(models).join('、') || '—'}`),
+    providers: Object.entries(object(data.modelsByProvider) ?? {}).map(([provider, models]) => {
+      const id = gatewayText(provider)
+      return `${id ? providerName(id) : '—'}：${names(models).join('、') || '—'}`
+    }),
     keys: rows(data.keys).map((key, index) => {
       const usage = object(key.usage)
       return {
         label: typeof key.label === 'string' && /^Key #\d+$/.test(key.label) ? key.label : `Key #${index + 1}`,
         routes: routeFields.map(([label, mode, field]) => {
-          const allowed = names(key[field]).map(item => field === 'allowedAccounts' ? accountNames.get(item) ?? maskAccount(item) : item)
+          const allowed = names(key[field]).map(item => field === 'allowedAccounts' ? accountNames.get(item) ?? maskAccount(item)
+            : field === 'allowedProviders' ? providerName(item) : item)
           return `${label} (${gatewayText(key[mode]) ?? '—'})：${allowed.join('、') || '—'}`
         }),
         inFlight: count(key.inFlight), maxConcurrent: count(key.maxConcurrent),

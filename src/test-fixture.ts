@@ -21,6 +21,7 @@ export const gatewayFixture = {
     { model: 'gpt-6.1-sol', state: 'unmapped', accounts: [] }
   ],
   modelsByProvider: { example: ['gpt-6.3-astra', 'gpt-6.2-sol'] },
+  providerNames: { example: '示例线路' },
   keys: [{
     label: 'Key #2', key: fixtureOnly, inFlight: 0, maxConcurrent: 4,
     allowedModels: ['gpt-6.3-astra'], modelListMode: 'allow', allowedProviders: ['example'], providerListMode: 'allow',

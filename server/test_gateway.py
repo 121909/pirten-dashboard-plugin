@@ -40,7 +40,8 @@ def fixture():
             {"id": "backup-id", "provider": "backup", "enabled": True, "available": True},
         ]},
         {"modelsByProvider": {"demo": ["gpt-6.3-astra", "gpt-6.1-sol"], "backup": ["gpt-6.2-sol"]},
-         "usableKeyCount": 3, "keys": [
+         "usableKeyCount": 3,
+         "providers": [{"id": "demo", "label": "演示线路"}, {"id": "backup", "label": "备用线路"}, "broken"], "keys": [
             {"key": KEY, "masked": "secret masked tail", "name": "private key name", "enabled": True, "id": "private key id",
              "allowedAccounts": ["demo-id"], "allowedProviders": ["demo"], "allowedModels": ["gpt-6.3-astra", KEY],
              "allowedRoutingGroups": ["example group"], "routingGroupListMode": "deny", "modelListMode": "allow",
@@ -66,6 +67,7 @@ class SnapshotTests(unittest.TestCase):
         accounts, keys = fixture()
         data = parse_snapshot(accounts, keys, ADMIN, NOW)
         self.assertEqual(data["usableKeyCount"], 3)
+        self.assertEqual(data["providerNames"], {"backup": "备用线路", "demo": "演示线路"})
         self.assertEqual(len(data["keys"]), 1)
         key, = data["keys"]
         self.assertEqual(key["label"], "Key #1")
@@ -101,6 +103,22 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual([row['name'] for row in data['gptModels'][0]['accounts']], expected)
         for name in names[1:]:
             self.assertNotIn(name, json.dumps(data, ensure_ascii=False))
+
+    def test_provider_names_prefer_keys_labels_and_fall_back_to_custom_or_id(self):
+        accounts = {"accounts": [{"provider": "custom-a"}, {"provider": "custom-b"}, {"provider": "custom-c"}]}
+        keys = {"modelsByProvider": {"custom-a": ["gpt-6.3-astra"], "custom-d": []},
+                "providers": [{"id": "custom-a", "label": ""}, {"id": "custom-b", "label": "取名B"}, "broken"]}
+        custom = {"providers": [{"id": "custom-a", "name": "自定义A"}, {"id": "custom-b", "name": "名字B"},
+                                {"id": "custom-c", "name": "名字C"}, {"id": "custom-c", "name": ""}]}
+        data = parse_snapshot(accounts, keys, ADMIN, NOW, custom)
+        self.assertEqual(data["providerNames"],
+                         {"custom-a": "自定义A", "custom-b": "取名B", "custom-c": "名字C", "custom-d": "custom-d"})
+        self.assertEqual(parse_snapshot(accounts, keys, ADMIN, NOW)["providerNames"],
+                         {"custom-a": "custom-a", "custom-b": "取名B", "custom-c": "custom-c", "custom-d": "custom-d"})
+        keys["keys"] = [{"enabled": True, "allowedProviders": ["custom-e"]}]
+        self.assertEqual(parse_snapshot(accounts, keys, ADMIN, NOW, custom)["providerNames"],
+                         {"custom-a": "自定义A", "custom-b": "取名B", "custom-c": "名字C",
+                          "custom-d": "custom-d", "custom-e": "custom-e"})
 
     def test_missing_and_mistyped_fields_are_unknown_not_available(self):
         data = parse_snapshot({"accounts": [{"provider": "demo", "maxRpm": True, "name": {}, "rateLimits": []}]}, {
@@ -153,6 +171,49 @@ class MonitorTests(unittest.TestCase):
             self.assertTrue(call.args[0].get_header("Authorization") == f"Bearer {ADMIN}")
         self.assertEqual(sum(not snapshot["cached"] for snapshot in snapshots), 1)
         self.assertTrue(all(snapshot["ok"] for snapshot in snapshots))
+
+    def test_provider_names_fetch_custom_providers_only_when_keys_labels_missing(self):
+        accounts, keys = fixture()
+        keys["providers"] = [{"id": "demo", "label": "演示线路"}]
+        custom = {"providers": [{"id": "backup", "name": "备用线路"}]}
+        self.opener.open.side_effect = [response({"success": True, "data": payload})
+                                        for payload in (accounts, keys, custom)]
+        data = self.monitor.get()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["providerNames"], {"backup": "备用线路", "demo": "演示线路"})
+        calls = self.opener.open.call_args_list
+        self.assertEqual([call.args[0].selector for call in calls],
+                         ["/api/accounts", "/api/keys", "/api/custom-providers"])
+        self.now += CACHE_SECONDS - 1
+        self.assertEqual(self.monitor.get(), {**data, "cached": True})
+        self.assertEqual(self.opener.open.call_count, 3)
+
+    def test_custom_providers_failure_keeps_snapshot_with_id_fallback(self):
+        accounts, keys = fixture()
+        keys.pop("providers")
+        self.opener.open.side_effect = [response({"success": True, "data": accounts}),
+                                        response({"success": True, "data": keys}),
+                                        urllib.error.URLError("fake custom failure")]
+        data = self.monitor.get()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["providerNames"], {"backup": "backup", "demo": "demo"})
+        self.assertEqual(self.monitor.get(), {**data, "cached": True})
+        self.assertEqual(self.opener.open.call_count, 3)
+
+    def test_custom_providers_not_fetched_when_keys_labels_cover_all_providers(self):
+        self.mock_success()
+        data = self.monitor.get()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["providerNames"], {"backup": "备用线路", "demo": "演示线路"})
+        self.assertEqual([call.args[0].selector for call in self.opener.open.call_args_list],
+                         ["/api/accounts", "/api/keys"])
+
+    def test_gateway_unreachable_has_no_provider_names_or_secrets(self):
+        self.opener.open.side_effect = urllib.error.URLError("fake network failure")
+        data = self.monitor.get()
+        self.assertFalse(data["ok"])
+        self.assertNotIn("providerNames", data)
+        self.assertNotIn(ADMIN, json.dumps(data))
 
     def test_429_on_second_request_keeps_snapshot_and_respects_hint(self):
         self.mock_success()
