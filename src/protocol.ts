@@ -36,6 +36,7 @@ export type DashboardReply =
   | { ok: false; error: DashboardError }
 
 export type GatewaySnapshot = {
+  graph: import('./routes.js').RouteGraph
   fetchedAt: number | null
   cached: boolean | null
   usableKeyCount: number | null

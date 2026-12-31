@@ -1,5 +1,6 @@
 """Read-only, credential-free snapshot of the agent2api management API."""
 
+import hashlib
 import json
 import math
 import os
@@ -114,6 +115,12 @@ def usage_limits(value):
     return result or None
 
 
+def mask_account(name):
+    if not name or len(name) < 5:
+        return name
+    return name[:6 if len(name) > 11 else 3] + '***'
+
+
 def parse_snapshot(accounts_data, keys_data, secret, now):
     key_rows = list(objects(keys_data.get("keys")))
     secrets = sorted({secret} | {row["key"] for row in key_rows if isinstance(row.get("key"), str) and row["key"]},
@@ -149,16 +156,30 @@ def parse_snapshot(accounts_data, keys_data, secret, now):
         }
 
     accounts = []
+    aliases = set()
+    for row in objects(accounts_data.get("accounts")):
+        for field in ("displayName", "name"):
+            name = text(row.get(field))
+            if name and len(name) >= 5:
+                aliases.add(name)
+
+    def account_ref(value):
+        if value and any(name in value for name in aliases):
+            return 'account-' + hashlib.sha256(value.encode()).hexdigest()[:24]
+        return value
+
     for row in objects(accounts_data.get("accounts")):
         balance, limits = row.get("lowBalance"), row.get("rateLimits")
         events = [event(model, item) for model, item in limits.items() if isinstance(item, dict)] if isinstance(limits, dict) else []
         accounts.append({
-            "id": text(row.get("id")), "provider": text(row.get("provider")),
-            "name": text(row.get("displayName")) or text(row.get("name")),
+            "id": account_ref(text(row.get("id"))), "provider": text(row.get("provider")),
+            "name": mask_account(text(row.get("displayName")) or text(row.get("name"))),
+            "routingGroups": strings(row.get("routingGroups")) if isinstance(row.get("routingGroups"), list) else None,
             "enabled": flag(row.get("enabled")), "available": flag(row.get("available")),
             "allowRouteSkip": flag(row.get("allowRouteSkip")), "expiresAt": timestamp(row.get("expiresAt")),
             **numbers(row, "priority maxRpm maxConcurrent rpmWaitSeconds"),
-            "lowBalance": {"mode": text(balance.get("mode")), "threshold": number(balance.get("threshold"))}
+            "lowBalance": {"mode": text(balance.get("mode")), "threshold": number(balance.get("threshold")),
+                           "active": flag(balance.get("active"))}
             if isinstance(balance, dict) else flag(balance),
             "limiters": [limiter(item) for item in objects(row.get("limiters"))],
             "limiterGroups": [
@@ -179,7 +200,8 @@ def parse_snapshot(accounts_data, keys_data, secret, now):
         keys.append({
             "label": f"Key #{index}", **numbers(row, "maxConcurrent inFlight"),
             **{mode: text(row.get(mode)) for mode in LIST_FIELDS},
-            **{field: strings(row.get(field)) for field in LIST_FIELDS.values()},
+            **{field: [account_ref(item) for item in strings(row.get(field))] if field == "allowedAccounts"
+               else strings(row.get(field)) for field in LIST_FIELDS.values()},
             "usage": {window: numbers(usage[window], "requests tokens") | {"resetsAt": timestamp(usage[window].get("resetsAt"))}
                       for window in WINDOWS if isinstance(usage.get(window), dict)},
             "usageLimit": usage_limits(row.get("usageLimit")),
@@ -188,7 +210,7 @@ def parse_snapshot(accounts_data, keys_data, secret, now):
     mapping = keys_data.get("modelsByProvider")
     models_by_provider = {text(provider): strings(models) for provider, models in mapping.items() if text(provider)} if isinstance(mapping, dict) else {}
     return {
-        "accounts": accounts, "keys": keys, "modelsByProvider": models_by_provider,
+        "accounts": accounts, "accountNamesMasked": True, "keys": keys, "modelsByProvider": models_by_provider,
         "usableKeyCount": number(keys_data.get("usableKeyCount")),
         "gptModels": model_states(accounts, models_by_provider, now),
     }

@@ -3,12 +3,12 @@ import { execFile } from 'node:child_process'
 import { createServer, type RequestListener } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { promisify } from 'node:util'
-import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import { openCredentials } from './credentials'
 import { toGatewayReply, toSnapshot } from './dashboard'
 import { apiFixture, fixtureOnly, gatewayFixture, snapshotFixture } from './test-fixture'
-import * as panel from './panel'
+import { mountFrame } from './test-panel'
 import * as main from './worker'
 
 const exec = promisify(execFile)
@@ -372,11 +372,11 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
     }
     return response
   }
-  let view: Awaited<ReturnType<typeof mount>> | undefined
+  let view: Awaited<ReturnType<typeof mountFrame>> | undefined
   try {
-    view = await mount(panel, { host })
+    view = await mountFrame(host)
     await view.toggle({ type: 'Collapsible', label: '看板地址' })
-    await view.type({ label: '本地服务监听地址' }, '0.0.0.0', { replace: true })
+    await view.type({ label: '本地服务监听地址' }, '0.0.0.0')
     await view.press({ text: '保存监听地址' })
     assert.ok(healthPids.length >= 2)
     assert.notEqual(healthPids[0], healthPids.at(-1))

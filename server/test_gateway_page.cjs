@@ -3,27 +3,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { parseHTML } = require('linkedom');
+const routes = require('../src/routes.js');
 
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
-const pageScript = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
+const pageScript = new vm.Script(html.match(/<script type="module">([\s\S]*?)<\/script>/)[1].replace(/^import .*;$/m, ''));
 const now = 1798675200;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function page(responses) {
-  const elements = new Map();
+function page(responses, localStorage) {
+  const { document } = parseHTML(html);
   const requests = [];
   let interval;
   let time = now * 1000;
   function get(id) {
-    if (!elements.has(id)) {
-      assert.ok(html.includes(`id="${id}"`), `missing page element ${id}`);
-      elements.set(id, { style: {}, hidden: ['pollingNotice', 'gatewayAccounts', 'gatewayRoutes'].includes(id), checked: true });
-    }
-    return elements.get(id);
+    return document.getElementById(id);
   }
+  get('auto').checked = true;
   pageScript.runInNewContext({
     Date: class extends Date { static now() { return time; } },
-    document: { getElementById: get },
+    document, localStorage, ...routes,
     setInterval: (fn, delay) => { assert.equal(delay, 30000); interval = fn; },
     fetch: async url => {
       requests.push(url);
@@ -49,7 +48,7 @@ test('gateway renders independently, escapes account data and keeps stale rows d
   await tick();
   assert.equal(dashboard.get('err').textContent, '官网模拟错误');
   assert.equal(dashboard.get('gatewayAccounts').hidden, false);
-  assert.match(dashboard.get('gatewayOverview').innerHTML, /gpt-6\.3-astra.*候选账号限流.*&lt;img&gt;/);
+  assert.match(dashboard.get('gatewayOverview').innerHTML, /gpt-6\.3-astra.*候选账号限流.*&lt;im\*\*\*/);
   assert.match(dashboard.get('gatewayAccountRows').innerHTML, /429.*限流中/);
   assert.match(dashboard.get('gatewayRouteRows').innerHTML, /Key #1.*deny.*&lt;group&gt;/);
   assert.doesNotMatch(dashboard.get('gatewayRouteRows').innerHTML, /<img>|<group>/);
@@ -79,4 +78,89 @@ test('unreachable gateway is a standalone notice and manual refresh does not byp
   dashboard.refresh();
   await tick();
   assert.deepEqual(dashboard.requests, ['/api/data', '/api/gateway', '/api/data?refresh=1']);
+});
+
+function graphData() {
+  const names = ['abcd', 'uvwxy', '123****5678', 'abcdef123456', '😀你好世界'];
+  const accounts = names.map((name, index) => ({
+    id: `row-${index}`, name, provider: index < 3 ? 'custom-example' : 'second',
+    enabled: index !== 4, available: true, lowBalance: index === 1, routingGroups: [index === 1 ? 'blue' : 'green'],
+    rateLimits: index === 2 ? [{ scope: 'account', status: 429, state: 'active' }] : [], limiters: [], limiterGroups: [],
+  }));
+  const modelsByProvider = { 'custom-example': ['gpt-6.3-astra', 'gpt-6.2-sol'], second: ['gpt-6.1-sol', 'extra'] };
+  const gptModels = Object.entries(modelsByProvider).flatMap(([provider, models]) => models.map(model => ({
+    model, accounts: accounts.filter(item => item.provider === provider), state: 'candidate', providers: [provider],
+  })));
+  const keys = [{ label: 'Key #1', inFlight: 1, usage: {}, allowedAccounts: [], allowedModels: [], allowedProviders: [],
+    modelListMode: 'allow', accountListMode: 'allow', providerListMode: 'allow', routingGroupListMode: 'allow', allowedRoutingGroups: [] }];
+  return { ok: true, polling: { state: 'active' }, fetched_at: now, accounts, modelsByProvider, gptModels, keys };
+}
+
+test('standalone SVG reflects paths, scoped in-flight keys, cooldowns and masked grouped accounts', async () => {
+  const data = graphData();
+  const dashboard = page([data]);
+  await tick();
+  const graph = dashboard.get('gatewayGraph');
+  const rendered = dashboard.get('gateway').outerHTML;
+  for (const { name } of data.accounts.slice(1)) assert.ok(!rendered.includes(name));
+  for (const label of ['abcd', 'uvw***', '123***', 'abcdef***', '😀你好***', 'custom-example', 'Key #1 在途 1，不限模型']) assert.ok(rendered.includes(label), label);
+  assert.equal(dashboard.get('gatewayAccountRows').querySelectorAll('details').length, 2);
+  assert.match(rendered, /custom\*\*\* · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/);
+  assert.equal(graph.querySelectorAll('path.route-edge').length, 9);
+  assert.equal(graph.querySelectorAll('path.flow').length, 7);
+  assert.match(rendered, /prefers-reduced-motion:no-preference/);
+  const accounts = graph.querySelectorAll('[data-node^="a-"]');
+  ['candidate', 'low', 'limited', 'candidate', 'unavailable'].forEach((state, index) => assert.ok(accounts[index].classList.contains(state)));
+  const key = data.keys[0];
+  Object.assign(key, { allowedModels: ['gpt-6.2-sol'], modelListMode: 'deny', allowedProviders: ['second'], providerListMode: 'deny',
+    allowedAccounts: ['row-0'], accountListMode: 'deny', allowedRoutingGroups: ['blue'] });
+  const scoped = page([data]);
+  await tick();
+  const flows = scoped.get('gatewayGraph').querySelectorAll('path.flow');
+  assert.equal(flows.length, 2);
+  assert.equal(flows[0].dataset.from, graph.querySelector('[data-node^="m-"]').dataset.node);
+  assert.equal(flows[0].dataset.to, flows[1].dataset.from);
+  assert.equal(flows[1].dataset.to, accounts[1].dataset.node);
+  key.routingGroupListMode = 'deny';
+  assert.ok(!routes.buildGraph(data).edges.some(edge => edge.active));
+  data.accounts[1].routingGroups = null;
+  assert.match(routes.buildGraph(data).notes[0], /路由组归属未知/);
+  key.inFlight = 0;
+  const idle = page([data]);
+  await tick();
+  assert.equal(idle.get('gatewayGraph').querySelectorAll('path.flow').length, 0);
+});
+
+test('pointer sorting follows the drag, persists only IDs, confines accounts and resets', async () => {
+  const data = graphData();
+  let saved;
+  const store = { getItem: () => saved, setItem: (_, value) => { saved = value; }, removeItem: () => { saved = null; } };
+  const first = page([data], store);
+  await tick();
+  const svg = first.get('gatewayGraph').querySelector('svg');
+  svg.setPointerCapture = () => {};
+  svg.getBoundingClientRect = () => ({ height: 233 });
+  const changed = [];
+  for (const column of ['m', 'a', 'p']) {
+    const target = svg.querySelector(`[data-node^="${column}-"]`);
+    const edge = svg.querySelector(`path[data-from="${target.dataset.node}"],path[data-to="${target.dataset.node}"]`);
+    const before = edge.getAttribute('d');
+    const pointer = { button: 0, pointerId: 1, target, clientY: 12 };
+    svg.onpointerdown(pointer);
+    svg.onpointermove({ ...pointer, clientY: 450 });
+    assert.notEqual(edge.getAttribute('d'), before);
+    svg.onpointerup({ ...pointer, type: 'pointerup' });
+    if (column === 'a') assert.equal(JSON.parse(saved).at(-3), target.dataset.node);
+    changed.push([target.dataset.node, target.getAttribute('transform')]);
+  }
+  assert.ok(JSON.parse(saved).every(id => /^[map]-[a-z0-9]+$/.test(id)));
+  assert.equal(JSON.parse(saved).at(-1), changed[1][0]);
+  changed[1][1] = svg.querySelector(`[data-node="${changed[1][0]}"]`).getAttribute('transform');
+  const next = page([data], store);
+  await tick();
+  const graph = next.get('gatewayGraph');
+  for (const [id, transform] of changed) assert.equal(graph.querySelector(`[data-node="${id}"]`).getAttribute('transform'), transform);
+  graph.querySelector('button').click();
+  assert.equal(saved, null);
+  assert.equal(graph.querySelector('[data-node^="m-"]').dataset.node, changed[0][0]);
 });

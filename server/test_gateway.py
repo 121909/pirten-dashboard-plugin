@@ -77,7 +77,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(key["usage"]["daily"], {"requests": 24, "tokens": 128, "resetsAt": NOW + 60})
         self.assertEqual(key["usageLimit"], {"daily": {"requests": 30, "tokens": 1000}, "maxTokens": 3000})
         account = data["accounts"][0]
-        self.assertEqual(account["name"], "account [已脱敏]")
+        self.assertEqual(account["name"], "accoun***")
         self.assertEqual(account["expiresAt"], NOW + 7200)
         self.assertEqual(account["lowBalance"]["threshold"], 0.5)
         self.assertEqual(account["limiterGroups"][0]["conditions"][0]["threshold"], 0)
@@ -87,6 +87,20 @@ class SnapshotTests(unittest.TestCase):
         for private in (ADMIN, KEY, "secret endpoint", "secret masked tail", "secret credential tail",
                         "private key name", "private key id", "untrusted error"):
             self.assertNotIn(private, serialized)
+
+    def test_account_names_are_private_in_snapshot_candidates_and_lists(self):
+        names = ['1234', 'abcxy', '123****7890', 'abcdef123456', '😀你好世界']
+        rows = [{'id': name, 'name': name, 'provider': 'demo'} for name in names]
+        data = parse_snapshot({'accounts': rows}, {
+            'modelsByProvider': {'demo': ['gpt-6.3-astra']},
+            'keys': [{'enabled': True, 'allowedAccounts': names}],
+        }, ADMIN, NOW)
+        self.assertTrue(data['accountNamesMasked'])
+        expected = ['1234', 'abc***', '123***', 'abcdef***', '😀你好***']
+        self.assertEqual([row['name'] for row in data['accounts']], expected)
+        self.assertEqual([row['name'] for row in data['gptModels'][0]['accounts']], expected)
+        for name in names[1:]:
+            self.assertNotIn(name, json.dumps(data, ensure_ascii=False))
 
     def test_missing_and_mistyped_fields_are_unknown_not_available(self):
         data = parse_snapshot({"accounts": [{"provider": "demo", "maxRpm": True, "name": {}, "rateLimits": []}]}, {

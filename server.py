@@ -344,6 +344,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, get_data(force=force))
         elif url.path == "/api/gateway":
             self._json(200, GATEWAY.get())
+        elif url.path == "/routes.js":
+            self._send(200, (BASE / "src" / "routes.js").read_bytes(), "text/javascript; charset=utf-8")
         elif url.path == "/api/health":
             self._json(200, polling_payload({"ok": True}))
         elif url.path in ("/", "/index.html"):

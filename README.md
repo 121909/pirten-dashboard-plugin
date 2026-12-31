@@ -54,25 +54,35 @@
 
 网关区块展示账号限制与近期事件、Provider / 模型映射及匿名 Key 的名单、并发和用量。网关返回的原始 Key、
 Key 尾缀、上游凭据与原始错误消息不会公开。和独立看板其他数据一样，能访问看板的客户端都能读取此脱敏快照。
-GPT 卡片仅展示与 Provider 映射匹配的候选账号及其最近限流状态，不推断具体 Key 的最终路由或测试实际生成请求。
+账号按 Provider 分组，可分别折叠。账号名按 Unicode 字符计数：不足 5 位原样显示，5–11 位展示前 3 位，
+超过 11 位展示前 6 位，隐藏部分统一为 `***`。服务在快照中先隐藏姓名并标记 `accountNamesMasked`，
+两个界面也会处理旧版服务的原始名称。分组标题缩写 Provider，路由节点和详情保留 Provider ID。
+
+连线表示模型、Provider、账号的路由关系。蓝线按在途 Key 的模型、Provider、账号和路由组名单推断，
+不表示实际命中。空名单不限；有路由组限制但账号未提供 `routingGroups` 时不高亮该路径。低余额配置不等同于
+余额不足，仅明确告警才显示低余额。开启减少动态效果时，蓝线静态高亮。所有状态都来自只读快照，不发送生成请求。
+
+拖动节点或聚焦后按 ↑ ↓ 调整列内顺序；账号限在同一 Provider 内调整，移动 Provider 会带动对应账号组。
+顺序仅保存节点标识，独立页用浏览器本地存储，插件用自身存储；点击「恢复默认顺序」清除偏好。
 
 ## 验证
 
 ```sh
+npm ci
 "${ORCA_CLI_COMMAND:-orca}" plugin types .
 "${ORCA_CLI_COMMAND:-orca}" plugin validate . --json
 "${ORCA_CLI_COMMAND:-orca}" plugin test . --json
 "${ORCA_CLI_COMMAND:-orca}" plugin check . --json
-npm ci
-npx tsc -p .
+npx tsc --noEmit -p .
 python3 -m unittest discover -s server
 node --test server/test_gateway_page.cjs
 ```
 
 测试包含一次真实的本机 Python 进程启动与清理，需要 Python 3.10 或更新版本。
 
-在有 Orca 桌面窗口且窗口已隐藏或最小化的环境中，可以用合成数据截图。
+插件采用 HTML 面板以支持原生 SVG 与指针拖动。`plugin check` 不渲染 HTML 面板；`plugin test` 通过模拟宿主和 DOM
+验证交互。可在已安装插件的 Orca 桌面环境截图检查实际布局，截图可能包含看板数据，请勿公开分享。
 
 ```sh
-"${ORCA_CLI_COMMAND:-orca}" plugin shot . --scenario populated --json
+"${ORCA_CLI_COMMAND:-orca}" plugin shot 121909.pirten-dashboard --panel pirten-dashboard --json
 ```

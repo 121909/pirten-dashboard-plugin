@@ -96,6 +96,7 @@
 <section id="gateway" class="card" aria-labelledby="gatewayTitle">
   <h2 id="gatewayTitle">agent2api 网关 · 路由与限流</h2>
   <p id="gatewayNotice" class="muted" role="status">加载中…</p>
+  <div id="gatewayGraph"></div>
   <div id="gatewayOverview"></div>
   <details id="gatewayAccounts" hidden>
     <summary>上游账号与限流</summary>
@@ -128,7 +129,8 @@
   </div>
 </div>
 
-<script>
+<script type="module">
+import { accountGroups, buildGraph, maskAccount, orderKey, renderGraph } from './routes.js';
 const $ = id => document.getElementById(id);
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtTime(iso) {
@@ -261,6 +263,16 @@ const gatewayFlag = value => value === true ? '是' : value === false ? '否' : 
 const gatewayLimit = value => value === 0 ? '未设' : gatewayValue(value);
 const gatewayList = values => esc(values.join('、') || '—');
 let gatewayPending = false, gatewayRetryAt = 0, gatewayShownAt = null;
+let routeOrder = [];
+try { routeOrder = JSON.parse(localStorage.getItem(orderKey)) || []; } catch {}
+
+function saveRouteOrder(order) {
+  routeOrder = order;
+  try {
+    if (order.length) localStorage.setItem(orderKey, JSON.stringify(order));
+    else localStorage.removeItem(orderKey);
+  } catch {}
+}
 
 function gatewayNotice(message, warning) {
   const element = $('gatewayNotice');
@@ -295,7 +307,7 @@ function gatewayAccountRows(accounts) {
 }
 
 function gatewayRouteRows(data) {
-  const accounts = new Map(data.accounts.filter(account => account.id).map(account => [account.id, account.name || account.id]));
+  const accounts = new Map(data.accounts.filter(account => account.id).map(account => [account.id, account.name]));
   const routes = Object.entries(data.modelsByProvider).map(([provider, models]) => {
     const names = data.accounts.filter(account => account.provider === provider).map(account => account.name).filter(Boolean);
     return `<p><strong>${esc(provider)}</strong> · ${gatewayList(names)}<br>${gatewayList(models)}</p>`;
@@ -304,7 +316,7 @@ function gatewayRouteRows(data) {
     ['账号', 'accountListMode', 'allowedAccounts'], ['路由组', 'routingGroupListMode', 'allowedRoutingGroups']];
   const keyRows = data.keys.map(key => {
     const routing = modes.map(([label, mode, field]) => `<p>${label} (${gatewayValue(key[mode])})：${gatewayList(
-      key[field].map(item => field === 'allowedAccounts' ? accounts.get(item) ?? item : item))}</p>`).join('');
+      (key[field] || []).map(item => field === 'allowedAccounts' ? accounts.get(item) ?? maskAccount(item) : item))}</p>`).join('');
     const usage = Object.entries(key.usage).map(([period, window]) => `<p>${esc(period)}：${gatewayValue(window.requests)} 请求 / ${gatewayValue(window.tokens)} tokens</p>`).join('');
     return `<tr><td>${esc(key.label)}</td><td>${routing}</td>
       <td>${gatewayValue(key.inFlight)} / ${gatewayValue(key.maxConcurrent)}</td>
@@ -323,18 +335,26 @@ function renderGateway(data) {
     : `网关更新于 ${gatewayTime(data.fetched_at)}`;
   gatewayNotice(`${status}（北京时间）${paused && data.ok ? ' · 正在显示上次成功的数据' : ''}`, paused);
   if (!data.ok || data.fetched_at === gatewayShownAt) return;
-  gatewayShownAt = data.fetched_at;
+  const graph = buildGraph(data);
+  const masked = name => maskAccount(name, data.accountNamesMasked === true);
+  const accounts = data.accounts.map(account => ({ ...account, name: masked(account.name) }));
+  renderGraph($('gatewayGraph'), graph, routeOrder, saveRouteOrder);
   $('gatewayOverview').innerHTML = `<p class="muted">模型状态依据 Provider 路由、账号标记与限流记录；不代表特定 Key 可路由，也不保证实际请求成功。</p>` +
     data.gptModels.map(model => {
       const [label, color] = gatewayModelStates[model.state] || gatewayModelStates.unknown;
       const candidates = model.accounts.map(account =>
-        `${account.name || account.provider}（${(gatewayModelStates[account.state] || gatewayModelStates.unknown)[0]}）`);
+        `${account.name ? masked(account.name) : account.provider}（${(gatewayModelStates[account.state] || gatewayModelStates.unknown)[0]}）`);
       return `<p><strong>${esc(model.model)}</strong> · <span class="${color}">${label}</span> · ${gatewayList(candidates.length ? candidates : model.providers)}</p>`;
     }).join('');
-  const accounts = gatewayAccountRows(data.accounts);
-  $('gatewayAccountRows').innerHTML = accounts ? `<table><thead><tr><th>账号 / Provider</th><th>优先级 / 状态</th><th>RPM / 并发</th><th>限流规则</th><th>近期上游限流记录（北京时间）</th></tr></thead><tbody>${accounts}</tbody></table>` : '<p class="muted">无上游账号数据</p>';
-  $('gatewayRouteRows').innerHTML = gatewayRouteRows(data);
+  const container = $('gatewayAccountRows');
+  const closed = new Set([...container.querySelectorAll('details:not([open])')].map(group => group.dataset.group));
+  container.innerHTML = accountGroups(graph, accounts).map(group =>
+    `<details data-group="${group.id}" ${closed.has(group.id) ? '' : 'open'}><summary>${esc(group.title)}</summary>` +
+    `<div class="table-wrap"><table><thead><tr><th>账号 / Provider</th><th>优先级 / 状态</th><th>RPM / 并发</th><th>限流规则</th><th>近期上游限流记录（北京时间）</th></tr></thead><tbody>${gatewayAccountRows(group.accounts)}</tbody></table></div></details>`
+  ).join('') || '<p class="muted">无上游账号数据</p>';
+  $('gatewayRouteRows').innerHTML = gatewayRouteRows({ ...data, accounts });
   $('gatewayAccounts').hidden = $('gatewayRoutes').hidden = false;
+  gatewayShownAt = data.fetched_at;
 }
 
 async function loadGateway() {

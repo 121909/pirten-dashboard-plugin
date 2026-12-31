@@ -1,4 +1,5 @@
 import type { DashboardSnapshot, GatewayReply, GatewaySnapshot, RecentRecord } from './protocol'
+import { buildGraph, maskAccount } from './routes.js'
 
 export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -139,7 +140,7 @@ function parts(...values: unknown[]): string {
     .filter(value => value !== null).join(' · ') || '—'
 }
 
-function gatewayAccount(account: Record<string, unknown>): GatewaySnapshot['accounts'][number] {
+function gatewayAccount(account: Record<string, unknown>, name: string): GatewaySnapshot['accounts'][number] {
   const balance = object(account.lowBalance)
   const rules = rows(account.limiters).map(rule => parts(
     rule.type, rule.action, rule.threshold, rule.reset, rule.enabled === false ? '停用' : null
@@ -151,7 +152,7 @@ function gatewayAccount(account: Record<string, unknown>): GatewaySnapshot['acco
     rules.push(parts(group.target, group.action, group.enabled === false ? '停用' : null, conditions.join('；')))
   }
   return {
-    name: gatewayText(account.name) ?? '—', provider: gatewayText(account.provider) ?? '—',
+    name, provider: gatewayText(account.provider) ?? '—',
     channel: gatewayText(account.channel),
     priority: typeof account.priority === 'number' && Number.isFinite(account.priority) ? account.priority : null,
     enabled: bool(account.enabled), available: bool(account.available), allowRouteSkip: bool(account.allowRouteSkip),
@@ -188,17 +189,17 @@ function gatewaySnapshot(data: Record<string, unknown>): GatewaySnapshot {
   const accountNames = new Map<string, string>()
   const accounts = rows(data.accounts).map(account => {
     const id = gatewayText(account.id)
-    const name = gatewayText(account.name)
+    const name = maskAccount(gatewayText(account.name), data.accountNamesMasked === true)
     if (id && name) accountNames.set(id, name)
-    return gatewayAccount(account)
+    return gatewayAccount(account, name)
   })
   return {
     fetchedAt: timestamp(data.fetched_at), cached: bool(data.cached), usableKeyCount: count(data.usableKeyCount),
-    accounts,
+    accounts, graph: buildGraph(data, gatewayText),
     models: rows(data.gptModels).map(model => ({
       model: gatewayText(model.model) ?? '—', state: gatewayStates.get(gatewayText(model.state) ?? '') ?? '—',
       candidates: rows(model.accounts).map(account => {
-        const name = gatewayText(account.name) ?? gatewayText(account.provider) ?? '—'
+        const name = account.name ? maskAccount(gatewayText(account.name), data.accountNamesMasked === true) : gatewayText(account.provider) ?? '—'
         return `${name}（${gatewayStates.get(gatewayText(account.state) ?? '') ?? '—'}）`
       }).join('、') || names(model.providers).join('、') || '—'
     })),
@@ -209,7 +210,7 @@ function gatewaySnapshot(data: Record<string, unknown>): GatewaySnapshot {
       return {
         label: typeof key.label === 'string' && /^Key #\d+$/.test(key.label) ? key.label : `Key #${index + 1}`,
         routes: routeFields.map(([label, mode, field]) => {
-          const allowed = names(key[field]).map(item => field === 'allowedAccounts' ? accountNames.get(item) ?? item : item)
+          const allowed = names(key[field]).map(item => field === 'allowedAccounts' ? accountNames.get(item) ?? maskAccount(item) : item)
           return `${label} (${gatewayText(key[mode]) ?? '—'})：${allowed.join('、') || '—'}`
         }),
         inFlight: count(key.inFlight), maxConcurrent: count(key.maxConcurrent),

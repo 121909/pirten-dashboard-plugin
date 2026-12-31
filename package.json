@@ -1,8 +1,10 @@
 {
   "name": "pirten-dashboard-plugin",
+  "type": "module",
   "private": true,
   "devDependencies": {
     "@types/node": "22.20.8",
+    "linkedom": "0.18.12",
     "typescript": "5.9.3"
   }
 }

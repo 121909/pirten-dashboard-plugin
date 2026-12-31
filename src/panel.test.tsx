@@ -1,8 +1,9 @@
 import { test } from 'node:test'
-import { assert, mockHost, mount } from 'orca/testing'
+import { assert, mockHost } from 'orca/testing'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import { toGatewayReply } from './dashboard'
-import * as panel from './panel'
+import { mountFrame } from './test-panel'
+import { orderKey } from './routes.js'
 import type { DashboardReply, DashboardSnapshot } from './protocol'
 import { fixtureOnly, gatewayFixture, snapshotFixture } from './test-fixture'
 
@@ -10,12 +11,66 @@ const autoRefreshSwitch = { type: 'Switch', label: '自动刷新 (30s)' }
 const recentRecords = { type: 'Collapsible', label: '最近记录' }
 const refreshIntervalMs = 30_000
 
+test('gateway SVG, grouping, masking, scoped flow and saved order survive reopening the HTML panel', async () => {
+  const names = ['四个字符', 'abcxy', '157****4321', 'abcdef123456']
+  const accounts = names.map((name, index) => ({
+    ...gatewayFixture.accounts[0], id: `account-${index}`, name, provider: index === 3 ? 'other' : 'example',
+    rateLimits: index === 2 ? [{ model: 'gpt-6.3-astra', state: 'active', status: 429 }] : [],
+    lowBalance: index === 1, enabled: index !== 3
+  }))
+  const data = {
+    ...gatewayFixture, accounts, modelsByProvider: { example: ['gpt-6.3-astra'], other: ['gpt-6.1-sol'] },
+    gptModels: [{ model: 'gpt-6.3-astra', accounts: accounts.slice(0, 3), providers: ['example'] }],
+    keys: [{ ...gatewayFixture.keys[0], inFlight: 2, allowedRoutingGroups: [], allowedAccounts: ['account-1'] }]
+  }
+  const host = mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
+    'dashboard.gateway': () => toGatewayReply(data)
+  } })
+  const view = await mountFrame(host)
+  let first = ''
+  try {
+    const serialized = JSON.stringify(toGatewayReply(data)) + view.tree()
+    for (const name of names.slice(1)) assert.equal(serialized.includes(name), false)
+    for (const name of ['四个字符', 'abc***', '157***', 'abcdef***']) assert.ok(view.tree().includes(name))
+    const doc = view.document
+    assert.equal(doc.querySelectorAll('#routes details').length, 2)
+    assert.match(doc.querySelector('#routes summary')!.textContent!, /exa\*\*\* · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/)
+    assert.equal(doc.querySelectorAll('path.route-edge').length, 6)
+    assert.equal(doc.querySelectorAll('path.flow').length, 2)
+    const nodes = doc.querySelectorAll<SVGGElement>('[data-node^="a-"]')
+    const statuses = ['candidate', 'low', 'limited', 'unavailable']
+    nodes.forEach((node, index) => assert.ok(node.classList.contains(statuses[index])))
+    assert.equal(doc.querySelector('path.flow[data-to^="a-"]')?.getAttribute('data-to'), nodes[1].dataset.node)
+    first = nodes[0].dataset.node!
+    const svg = doc.querySelector('svg')!
+    svg.onkeydown!.call(svg, { target: nodes[0], key: 'ArrowDown', preventDefault() {} } as unknown as KeyboardEvent)
+    await view.settled()
+    const saved = host.data().storage[orderKey] as string[]
+    assert.ok(saved.every(id => /^[map]-[a-z0-9]+$/.test(id)))
+    assert.equal(saved.at(-3), first)
+  } finally {
+    await view.unmount()
+  }
+  data.keys[0].inFlight = 0
+  const reopened = await mountFrame(host)
+  try {
+    assert.equal(reopened.document.querySelectorAll('path.flow').length, 0)
+    assert.equal(reopened.document.querySelectorAll('[data-node^="a-"]')[1].getAttribute('data-node'), first)
+    await reopened.press({ text: '恢复默认顺序' })
+    assert.equal(host.data().storage[orderKey], undefined)
+    assert.equal(reopened.document.querySelector('[data-node^="a-"]')?.getAttribute('data-node'), first)
+  } finally {
+    await reopened.unmount()
+  }
+})
+
 test('shows gateway limits, model candidates and anonymous routes without expanding any section', async () => {
   const host = mockHost({ requests: {
     'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
     'dashboard.gateway': () => toGatewayReply(gatewayFixture)
   } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     for (const text of [
       'agent2api 网关 · 路由与限流', '上游账号与限流', '模型路由与可用 Key',
@@ -53,7 +108,7 @@ test('honors gateway pauses while dashboard refreshes and recovers without losin
       return toGatewayReply(gatewayFixture)
     }
   } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     assert.ok(view.find({ text: /429.*退避至.*上次成功快照/ }))
     assert.ok(view.find({ text: /缓存 是/ }))
@@ -85,7 +140,7 @@ test('gateway authentication failure does not block records or persist across ad
     'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }),
     'dashboard.gateway': () => ++reads === 1 ? toGatewayReply(null, 401) : toGatewayReply(gatewayFixture)
   } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     assert.ok(view.find({ text: /401\/403.*退避至/ }))
     await view.toggle(recentRecords)
@@ -93,7 +148,7 @@ test('gateway authentication failure does not block records or persist across ad
     await view.press({ text: '刷新' })
     assert.equal(reads, 1)
     await view.toggle({ type: 'Collapsible', label: '看板地址' })
-    await view.type({ label: '看板基础地址' }, 'https://new.example', { replace: true })
+    await view.type({ label: '看板基础地址' }, 'https://new.example')
     await view.press({ text: '保存地址' })
     assert.ok(view.find({ text: 'gpt-6.3-astra' }))
     assert.equal(view.find({ text: /退避至/ }), null)
@@ -105,7 +160,7 @@ test('gateway authentication failure does not block records or persist across ad
 test('shows today’s spending and opens recent records only when requested', async () => {
   let next = snapshotFixture
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     assert.ok(view.find({ text: '今日消费' }))
     assert.ok(view.find({ text: '$1.2345' }))
@@ -132,7 +187,7 @@ test('keeps the snapshot and manual error during a failed automatic retry, then 
   mock.timers.enable({ apis: ['setInterval'] })
   let next: DashboardReply = { ok: true, snapshot: snapshotFixture }
   const host = mockHost({ requests: { 'dashboard.read': () => next } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     assert.ok(view.find({ type: 'Heading', text: '87.5%' }))
     assert.ok(view.find({ text: '目标 90%' }))
@@ -143,7 +198,7 @@ test('keeps the snapshot and manual error during a failed automatic retry, then 
 
     next = { ok: false, error: 'unavailable' }
     await view.press({ text: '刷新' })
-    const manualError = view.find({ type: 'Callout' })?.text
+    const manualError = view.find({ type: 'Callout' })?.textContent
     assert.match(manualError ?? '', /无法连接 Pirten 看板/)
     assert.ok(view.find({ text: '下方仍显示上一次成功读取的快照。' }))
     assert.ok(view.find({ type: 'Heading', text: '87.5%' }))
@@ -151,7 +206,7 @@ test('keeps the snapshot and manual error during a failed automatic retry, then 
     next = { ok: false, error: 'http' }
     mock.timers.tick(refreshIntervalMs)
     await view.settled()
-    assert.equal(view.find({ type: 'Callout' })?.text, manualError)
+    assert.equal(view.find({ type: 'Callout' })?.textContent, manualError)
 
     next = { ok: true, snapshot: { ...snapshotFixture, cached: true, suspended: true, recent: [] } }
     mock.timers.tick(refreshIntervalMs)
@@ -179,7 +234,7 @@ test('shows a missing reason only for records that have not passed', async () =>
     ]
   }
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     await view.toggle(recentRecords)
     assert.equal(view.findAll({ type: 'Badge', text: '通过' }).length, 3)
@@ -210,12 +265,12 @@ test('shows pending records with a neutral 判定中 badge, turns, reason and hi
     ]
   }
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     await view.toggle(recentRecords)
     const badge = view.find({ type: 'Badge', text: '判定中' })
     assert.ok(badge)
-    assert.equal(badge.props.tone, 'neutral')
+    assert.ok(badge.classList.contains('neutral'))
     assert.equal(view.find({ type: 'Badge', text: '待判定' }), null)
     assert.equal(view.find({ type: 'Badge', text: '未通过' }), null)
     assert.ok(view.find({ text: '助手回复轮数不足' }))
@@ -244,12 +299,12 @@ test('shows covered records as 不计入 with neutral badge, reason and adoption
     }]
   }
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     await view.toggle(recentRecords)
     const badge = view.find({ type: 'Badge', text: '不计入' })
     assert.ok(badge)
-    assert.equal(badge.props.tone, 'neutral')
+    assert.ok(badge.classList.contains('neutral'))
     assert.equal(view.find({ type: 'Badge', text: '判定未知' }), null)
     assert.ok(view.find({ text: '开源许可限制，不予采用' }))
     assert.ok(view.find({ text: '用户 5 轮 · 助手 62 轮' }))
@@ -274,7 +329,7 @@ test('refreshes every 30 seconds while visible, persists the switch and cancels 
     reads++
     return { ok: true, snapshot: snapshotFixture }
   } } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     assert.equal(view.valueOf(autoRefreshSwitch), true)
     assert.equal(reads, 1)
@@ -309,7 +364,7 @@ test('refreshes every 30 seconds while visible, persists the switch and cancels 
   assert.equal(timers.length, 1)
   assert.ok(cancel.mock.calls.some(call => call.arguments[0] === timers[0].result))
 
-  const reopened = await mount(panel, { host })
+  const reopened = await mountFrame(host)
   try {
     assert.equal(reopened.valueOf(autoRefreshSwitch), false)
     assert.equal(reads, 5)
@@ -341,7 +396,7 @@ test('skips automatic reads while busy and keeps the last snapshot when a retry 
     }
     return { ok: true, snapshot: { ...snapshotFixture, passRate: reads === 1 ? 87.5 : 90 } }
   } } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     mock.timers.tick(refreshIntervalMs)
     await readStarted
@@ -374,10 +429,10 @@ test('masks input, saves a local token and refreshes without showing the submitt
       }
     }
   })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     assert.ok(view.find({ text: '未配置 Token 或 Token 已失效。' }))
-    assert.equal(view.find({ label: 'Pirten Token' })?.props.type, 'password')
+    assert.equal(view.find({ label: 'Pirten Token' })?.querySelector('input')?.type, 'password')
     await view.type({ label: 'Pirten Token' }, fixtureOnly)
     assert.equal(JSON.stringify(view.tree()).includes(fixtureOnly), false)
     await view.press({ text: '保存 Token' })
@@ -390,10 +445,10 @@ test('masks input, saves a local token and refreshes without showing the submitt
 
 test('saves a remote address and offers remote configuration guidance without a token input', async () => {
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: false, error: 'need_token' }) } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     await view.toggle({ type: 'Collapsible', label: '看板地址' })
-    await view.type({ label: '看板基础地址' }, 'https://remote.example:8765/', { replace: true })
+    await view.type({ label: '看板基础地址' }, 'https://remote.example:8765/')
     await view.press({ text: '保存地址' })
     assert.equal(host.data().storage[ADDRESS_KEY], 'https://remote.example:8765')
     assert.ok(view.find({ text: '请在远程看板所在机器上配置 Token。' }))
@@ -405,19 +460,19 @@ test('saves a remote address and offers remote configuration guidance without a 
 
 test('validates and persists the local service bind host with a LAN safety hint', async () => {
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: snapshotFixture }) } })
-  const view = await mount(panel, { host })
+  const view = await mountFrame(host)
   try {
     await view.toggle({ type: 'Collapsible', label: '看板地址' })
-    await view.type({ label: '本地服务监听地址' }, '0.0.0.0', { replace: true })
+    await view.type({ label: '本地服务监听地址' }, '0.0.0.0')
     assert.ok(view.find({ text: /非回环监听会允许局域网其他设备读取看板/ }))
     await view.press({ text: '保存监听地址' })
     assert.equal(host.data().storage[BIND_HOST_KEY], '0.0.0.0')
 
-    await view.type({ label: '本地服务监听地址' }, 'localhost', { replace: true })
+    await view.type({ label: '本地服务监听地址' }, 'localhost')
     await view.press({ text: '保存监听地址' })
     assert.equal(host.data().storage[BIND_HOST_KEY], '127.0.0.1')
 
-    await view.type({ label: '本地服务监听地址' }, 'not-an-ip', { replace: true })
+    await view.type({ label: '本地服务监听地址' }, 'not-an-ip')
     await view.press({ text: '保存监听地址' })
     assert.equal(host.data().storage[BIND_HOST_KEY], '127.0.0.1')
     assert.ok(view.find({ text: /请输入合法的 IPv4 地址或 localhost/ }))
