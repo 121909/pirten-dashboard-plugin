@@ -29,7 +29,7 @@ export const apiFixture = {
       user_turns: 2,
       assistant_turns: 3,
       reason_label: '轮次不足',
-      reason_hint: fixtureOnly,
+      reason_hint: '助手回复轮数需达到 15 轮',
       adoption: '不予采用',
       judged_at: '2026-01-20T14:00:00Z',
       recorded_at: '2026-01-20T13:55:00Z',
@@ -75,6 +75,7 @@ export const snapshotFixture: DashboardSnapshot = {
     userTurns: 2,
     assistantTurns: 3,
     reason: '轮次不足',
+    reasonHint: '助手回复轮数需达到 15 轮',
     adoption: '不予采用',
     judgedAt: Date.parse('2026-01-20T14:00:00Z'),
     recordedAt: Date.parse('2026-01-20T13:55:00Z')

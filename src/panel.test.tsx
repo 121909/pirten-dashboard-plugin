@@ -70,7 +70,7 @@ test('keeps the snapshot and manual error during a failed automatic retry, then 
     assert.ok(view.find({ text: '目标 90%' }))
     await view.toggle(recentRecords)
     assert.ok(view.find({ text: '采纳 不予采用' }))
-    assert.ok(view.find({ text: '轮次 · 用户 2 / 助手 3' }))
+    assert.ok(view.find({ text: '用户 2 轮 · 助手 3 轮' }))
     assert.ok(view.find({ text: '免考核' }))
 
     next = { ok: false, error: 'unavailable' }
@@ -122,6 +122,45 @@ test('shows a missing reason only for records that have not passed', async () =>
     await view.press({ text: '刷新' })
     assert.ok(view.find({ type: 'Badge', text: '未通过' }))
     assert.equal(view.findAll({ type: 'Text', text: '原因未提供' }).length, 1)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('shows pending records with a neutral 判定中 badge, turns, reason and hint without retract actions', async () => {
+  const base = snapshotFixture.recent[0]
+  let next: DashboardSnapshot = {
+    ...snapshotFixture,
+    recent: [
+      { ...base, verdict: 'pass', reason: null, reasonHint: null, judgedAt: Date.parse('2026-12-31T08:49:42Z'), recordedAt: Date.parse('2026-12-31T08:49:42Z') },
+      {
+        verdict: 'pending', userTurns: 2, assistantTurns: 13,
+        reason: '助手回复轮数不足', reasonHint: '当前有效历史助手消息为 13 轮，至少需要 15 轮。',
+        adoption: '冷静期内', judgedAt: null, recordedAt: Date.parse('2026-12-31T08:35:48Z')
+      },
+      { ...base, verdict: 'pass', reason: null, reasonHint: null, judgedAt: Date.parse('2026-12-31T08:29:01Z'), recordedAt: Date.parse('2026-12-31T08:29:00Z') }
+    ]
+  }
+  const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
+  const view = await mount(panel, { host })
+  try {
+    await view.toggle(recentRecords)
+    const badge = view.find({ type: 'Badge', text: '判定中' })
+    assert.ok(badge)
+    assert.equal(badge.props.tone, 'neutral')
+    assert.equal(view.find({ type: 'Badge', text: '待判定' }), null)
+    assert.equal(view.find({ type: 'Badge', text: '未通过' }), null)
+    assert.ok(view.find({ text: '助手回复轮数不足' }))
+    assert.ok(view.find({ text: '用户 2 轮 · 助手 13 轮' }))
+    assert.ok(view.find({ text: '采纳 冷静期内' }))
+    assert.ok(view.find({ text: '当前有效历史助手消息为 13 轮，至少需要 15 轮。' }))
+    assert.equal(view.find({ text: '撤回' }), null)
+    assert.equal(JSON.stringify(view.tree()).includes('retract_token'), false)
+
+    next = { ...next, recent: [] }
+    await view.press({ text: '刷新' })
+    assert.ok(view.find({ label: '暂无记录' }))
+    assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
   }

@@ -3,6 +3,7 @@ export type RecentRecord = {
   userTurns: number | null
   assistantTurns: number | null
   reason: string | null
+  reasonHint: string | null
   adoption: string | null
   judgedAt: number | null
   recordedAt: number | null

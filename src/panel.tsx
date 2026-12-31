@@ -61,7 +61,7 @@ const standingLabels = new Map([
 const verdictLabels: Record<RecentRecord['verdict'], { label: string; tone: Tone }> = {
   pass: { label: '通过', tone: 'success' },
   fail: { label: '未通过', tone: 'danger' },
-  pending: { label: '待判定', tone: 'warning' },
+  pending: { label: '判定中', tone: 'neutral' },
   unknown: { label: '判定未知', tone: 'neutral' }
 }
 
@@ -286,7 +286,8 @@ function RecordRow({ entry }: { entry: RecentRecord }) {
         <Text muted size="xs">采纳 {entry.adoption ?? '未知'}</Text>
       </Row>
       {reason && <Text size="sm">{reason}</Text>}
-      <Text muted size="xs">轮次 · 用户 {entry.userTurns ?? '—'} / 助手 {entry.assistantTurns ?? '—'}</Text>
+      <Text size="xs">用户 {entry.userTurns ?? '—'} 轮 · 助手 {entry.assistantTurns ?? '—'} 轮</Text>
+      {entry.reasonHint && <Text muted size="xs">{entry.reasonHint}</Text>}
       {time !== null && (
         <Text muted size="xs">{entry.judgedAt !== null ? '判定' : '记录'}于 {dateFormat.format(time)}</Text>
       )}

@@ -11,6 +11,22 @@ export default defineCheck({
       })
     }
   },
+  pending: {
+    storage: { autoRefresh: false },
+    requests: {
+      'dashboard.read': () => ({
+        ok: true,
+        snapshot: {
+          ...snapshotFixture,
+          recent: [{
+            verdict: 'pending', userTurns: 2, assistantTurns: 13,
+            reason: '助手回复轮数不足', reasonHint: '当前有效历史助手消息为 13 轮，至少需要 15 轮。',
+            adoption: '冷静期内', judgedAt: null, recordedAt: Date.now() - 60_000
+          }]
+        }
+      })
+    }
+  },
   suspended: {
     storage: { autoRefresh: false },
     requests: {

@@ -91,9 +91,9 @@
   <details class="card" id="recentRecords">
     <summary>最近记录 <span class="muted" id="recentRate"></span></summary>
     <div class="strip" id="strip"></div>
-    <div class="muted">左 → 右 = 最新 → 较早（绿=通过，红=未通过，琥珀=短会话豁免/特殊）</div>
+    <div class="muted">左 → 右 = 最新 → 较早（绿=通过，红=未通过，灰=判定中，琥珀=特殊；悬停查看判定提示）</div>
     <table style="margin-top:12px">
-      <thead><tr><th>时间</th><th>结果</th><th>轮数 (助手/用户)</th><th>未通过原因 / 采纳状态</th></tr></thead>
+      <thead><tr><th>时间</th><th>结果</th><th>轮数（用户/助手）</th><th>原因 / 采纳状态</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </details>
@@ -124,15 +124,18 @@ function verdictBadge(r) {
     return noCredit ? '<span class="tag n">通过·不计</span>' : '<span class="tag p">通过</span>';
   }
   if (v === 'fail') return '<span class="tag f">未通过</span>';
-  if (v === 'excluded' || r.pre_retract_status) return '<span class="tag n">不计入</span>';
+  if (v === 'pending') return '<span class="tag n">判定中</span>';
+  if (v === 'excluded' || (r.pre_retract_status && r.pre_retract_status !== 'pass')) return '<span class="tag n">不计入</span>';
   return `<span class="tag c">${esc(v || '待定')}</span>`;
 }
 function stripDot(r) {
-  const b = verdictBadge(r);
-  const cls = b.includes('tag p') ? 'p' : (b.includes('tag f') ? 'f' : (b.includes('tag c') ? 'c' : 'c'));
-  const mark = cls === 'p' ? '✓' : cls === 'f' ? '✕' : '·';
-  const title = `${fmtTime(r.recorded_at)} | ${r.assistant_turns}轮助手/${r.user_turns}轮用户 | ${r.reason_label || r.adoption_label || r.adoption || ''}`;
-  return `<span class="dot ${cls}" title="${esc(title)}" style="background:${cls==='p'?'var(--green)':cls==='f'?'var(--red)':'var(--amber)'}">${mark}</span>`;
+  const v = r.verdict || '';
+  const cls = v === 'pass' ? 'p' : (v === 'fail' ? 'f' : (v === 'pending' ? 'n' : 'c'));
+  const bg = cls === 'p' ? 'var(--green)' : cls === 'f' ? 'var(--red)' : cls === 'n' ? 'var(--muted)' : 'var(--amber)';
+  const mark = cls === 'p' ? '✓' : cls === 'f' ? '✕' : cls === 'n' ? '…' : '·';
+  const state = cls === 'n' ? '判定中 · ' : '';
+  const title = `${fmtTime(r.recorded_at)} | ${state}用户 ${r.user_turns ?? '-'} 轮 · 助手 ${r.assistant_turns ?? '-'} 轮 | ${r.reason_label || ''} ${r.adoption || ''} ${r.reason_hint || ''}`.trim();
+  return `<span class="dot ${cls}" title="${esc(title)}" style="background:${bg}">${mark}</span>`;
 }
 
 async function load(force) {
@@ -208,21 +211,23 @@ function render(d) {
     <div class="card"><div class="k-label">状态</div><div class="k-val" style="font-size:20px">${st.suspended ? '<span class="bad">已停权</span>' : '<span class="ok">正常</span>'}</div><div class="k-sub">${esc(s.next_upgrade_need || st.parallel_hint || '暂无升档提示')}</div></div>
   `;
 
-  const recent = q.recent || [];
+  const recent = Array.isArray(q.recent_all) ? q.recent_all : (Array.isArray(q.recent) ? q.recent : []);
   const passN = recent.filter(x => x.verdict === 'pass').length;
+  const pendingN = recent.filter(x => x.verdict === 'pending').length;
   $('recentRate').textContent = recent.length
-    ? `${recent.length} 条 · 通过 ${passN}/${recent.length} (${Math.round(passN/recent.length*100)}%)`
+    ? `${recent.length} 条 · 通过 ${passN} 条${pendingN ? ` · 判定中 ${pendingN} 条` : ''}`
     : '0 条';
   $('strip').innerHTML = recent.map(stripDot).join('') || '<span class="muted">暂无记录</span>';
 
   $('rows').innerHTML = recent.map(r => `
-    <tr>
+    <tr title="${esc(r.reason_hint || '')}">
       <td class="muted" style="white-space:nowrap">${fmtTime(r.recorded_at || r.judged_at)}</td>
       <td>${verdictBadge(r)}</td>
-      <td style="white-space:nowrap"><b>${r.assistant_turns ?? '-'}</b> / ${r.user_turns ?? '-'}</td>
+      <td style="white-space:nowrap">用户 ${r.user_turns ?? '-'} 轮 · 助手 ${r.assistant_turns ?? '-'} 轮</td>
       <td>
-        ${r.reason_label ? `<div class="${r.reason_code==='secret'?'bad':'warn'}" style="font-weight:500">${esc(r.reason_label)}</div>` : ''}
+        ${r.reason_label ? `<div class="${r.verdict === 'pending' ? '' : (r.reason_code==='secret'?'bad':'warn')}" style="font-weight:500">${esc(r.reason_label)}</div>` : ''}
         <div class="muted">${esc(r.adoption_label || r.adoption || '')}${r.all_reasons && r.all_reasons.length ? ' · 另有: ' + esc(r.all_reasons.map(x=>x.label||x).join('、')) : ''}</div>
+        ${r.verdict === 'pending' && r.retract_hint ? `<div class="muted">${esc(r.retract_hint)}</div>` : ''}
       </td>
     </tr>`).join('');
 

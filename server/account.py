@@ -2,6 +2,7 @@
 
 import math
 import re
+from datetime import datetime
 
 
 TIER_NAMES = {"new": "新号待首检", "S": "S 档", "A": "A 档", "B": "B 档", "C": "C 档", "paused": "暂停续额"}
@@ -149,6 +150,44 @@ def account_tier(value):
         "benefits": benefits,
         "benefits_label": "已解锁" if active is True else "预计权益" if active is False else None,
     }
+
+
+def _recorded_timestamp(item):
+    value = item.get("recorded_at")
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def recent_all(quality, limit=20):
+    """Merge upstream judged `recent` with pending `retractable` items, newest first.
+
+    Upstream `/contribute/quality` only lists judged rows in `recent`, so `quality.recent`
+    is left untouched for pass-rate scripts while `quality.recent_all` includes pending.
+    """
+    quality = as_dict(quality)
+    recent = quality.get("recent")
+    recent_items = [item for item in recent if isinstance(item, dict)] if isinstance(recent, list) else []
+    retractable = quality.get("retractable")
+    pending_items = [
+        item for item in retractable
+        if isinstance(item, dict) and item.get("verdict") == "pending"
+    ] if isinstance(retractable, list) else []
+
+    known_times = {item.get("recorded_at") for item in recent_items if item.get("recorded_at")}
+    merged = list(recent_items)
+    merged.extend(
+        item for item in pending_items
+        if not item.get("recorded_at") or item.get("recorded_at") not in known_times
+    )
+    merged.sort(key=_recorded_timestamp, reverse=True)
+    return [
+        {key: value for key, value in item.items() if key != "retract_token"}
+        for item in merged[:max(0, limit)]
+    ]
 
 
 def account_fields(quality):

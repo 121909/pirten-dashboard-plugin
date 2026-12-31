@@ -54,6 +54,7 @@ function recentRecord(value: unknown): RecentRecord[] {
     userTurns: count(record.user_turns),
     assistantTurns: count(record.assistant_turns),
     reason: text(record.reason_label) ?? text(record.reason_code),
+    reasonHint: text(record.reason_hint, 500),
     adoption: text(record.adoption),
     judgedAt: timestamp(record.judged_at),
     recordedAt: timestamp(record.recorded_at)
@@ -117,7 +118,10 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
 
   const standing = { ...qualityStanding, ...statusStanding }
   const reasons = Array.isArray(quality?.reason_counts) ? quality.reason_counts : []
-  const recent = Array.isArray(quality?.recent) ? quality.recent : []
+  // Prefer recent_all (includes pending records); fall back for older backends.
+  const recent = Array.isArray(quality?.recent_all)
+    ? quality.recent_all
+    : (Array.isArray(quality?.recent) ? quality.recent : [])
 
   return {
     fetchedAt: timestamp(data.fetched_at),

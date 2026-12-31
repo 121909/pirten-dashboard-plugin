@@ -47,12 +47,61 @@ test('preserves zero values and accepts quality standing when summary is absent'
     userTurns: 0,
     assistantTurns: null,
     reason: 'too_short',
+    reasonHint: null,
     adoption: null,
     judgedAt: null,
     recordedAt: null
   }])
   assert.equal(toSnapshot({ ok: false, quality: apiFixture.quality }), null)
   assert.equal(toSnapshot({ ok: true }), null)
+})
+
+test('prefers recent_all with pending records in order and falls back to recent', () => {
+  const passRecord = {
+    verdict: 'pass', user_turns: 3, assistant_turns: 58,
+    reason_label: '', reason_hint: '', adoption: '冷静期内',
+    judged_at: '2026-12-31T08:49:42Z', recorded_at: '2026-12-31T08:49:42Z',
+    retract_token: fixtureOnly
+  }
+  const pendingRecord = {
+    verdict: 'pending', user_turns: 2, assistant_turns: 13,
+    reason_code: 'short_trajectory', reason_label: '助手回复轮数不足',
+    reason_hint: '当前有效历史助手消息为 13 轮，至少需要 15 轮。',
+    adoption: '冷静期内', judged_at: '', recorded_at: '2026-12-31T08:35:48Z',
+    pre_retract_status: 'pending', retract_token: fixtureOnly
+  }
+  const olderRecord = {
+    verdict: 'pass', user_turns: 3, assistant_turns: 46,
+    reason_label: '', adoption: '冷静期内',
+    judged_at: '2026-12-31T08:29:01Z', recorded_at: '2026-12-31T08:29:00Z'
+  }
+  const snapshot = toSnapshot({
+    ...apiFixture,
+    quality: {
+      ...apiFixture.quality,
+      recent: [passRecord, olderRecord],
+      recent_all: [passRecord, pendingRecord, olderRecord]
+    }
+  })
+  assert.equal(snapshot?.recent.length, 3)
+  assert.deepEqual(snapshot?.recent.map(item => item.verdict), ['pass', 'pending', 'pass'])
+  assert.deepEqual(snapshot?.recent[1], {
+    verdict: 'pending', userTurns: 2, assistantTurns: 13,
+    reason: '助手回复轮数不足', reasonHint: '当前有效历史助手消息为 13 轮，至少需要 15 轮。',
+    adoption: '冷静期内', judgedAt: null, recordedAt: Date.parse('2026-12-31T08:35:48Z')
+  })
+  assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
+
+  const fallback = toSnapshot({
+    ...apiFixture,
+    quality: { ...apiFixture.quality, recent: [passRecord], recent_all: 'invalid' }
+  })
+  assert.equal(fallback?.recent.length, 1)
+  assert.equal(fallback?.recent[0].verdict, 'pass')
+  assert.equal(fallback?.recent[0].reasonHint, null)
+
+  const empty = toSnapshot({ ...apiFixture, quality: { ...apiFixture.quality, recent_all: [] } })
+  assert.deepEqual(empty?.recent, [])
 })
 
 test('worker reads the default endpoint without credentials, redirects or duplicate concurrent requests', async () => {
