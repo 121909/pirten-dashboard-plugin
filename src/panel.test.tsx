@@ -166,6 +166,37 @@ test('shows pending records with a neutral 判定中 badge, turns, reason and hi
   }
 })
 
+test('shows covered records as 不计入 with neutral badge, reason and adoption instead of 判定未知', async () => {
+  let next: DashboardSnapshot = {
+    ...snapshotFixture,
+    recent: [{
+      verdict: 'covered', userTurns: 5, assistantTurns: 62,
+      reason: '开源许可限制，不予采用', reasonHint: '检测到受许可约束的代码，本次不计入通过率。',
+      adoption: '冷静期内', judgedAt: Date.parse('2026-12-31T05:35:50Z'), recordedAt: Date.parse('2026-12-31T05:35:49Z')
+    }]
+  }
+  const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
+  const view = await mount(panel, { host })
+  try {
+    await view.toggle(recentRecords)
+    const badge = view.find({ type: 'Badge', text: '不计入' })
+    assert.ok(badge)
+    assert.equal(badge.props.tone, 'neutral')
+    assert.equal(view.find({ type: 'Badge', text: '判定未知' }), null)
+    assert.ok(view.find({ text: '开源许可限制，不予采用' }))
+    assert.ok(view.find({ text: '用户 5 轮 · 助手 62 轮' }))
+    assert.ok(view.find({ text: '采纳 冷静期内' }))
+    assert.ok(view.find({ text: '检测到受许可约束的代码，本次不计入通过率。' }))
+
+    next = { ...next, recent: [{ ...next.recent[0], verdict: 'unknown', reason: null }] }
+    await view.press({ text: '刷新' })
+    assert.ok(view.find({ type: 'Badge', text: '判定未知' }))
+    assert.equal(view.find({ type: 'Badge', text: '不计入' }), null)
+  } finally {
+    await view.unmount()
+  }
+})
+
 test('refreshes every 30 seconds while visible, persists the switch and cancels the timer on close', async ({ mock }) => {
   mock.timers.enable({ apis: ['setInterval'] })
   const schedule = mock.method(globalThis, 'setInterval')

@@ -38,6 +38,7 @@ function verdict(value: unknown): RecentRecord['verdict'] {
   switch (value) {
     case 'pass':
     case 'fail':
+    case 'covered':
     case 'pending':
       return value
     default:

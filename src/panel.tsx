@@ -61,6 +61,7 @@ const standingLabels = new Map([
 const verdictLabels: Record<RecentRecord['verdict'], { label: string; tone: Tone }> = {
   pass: { label: '通过', tone: 'success' },
   fail: { label: '未通过', tone: 'danger' },
+  covered: { label: '不计入', tone: 'neutral' },
   pending: { label: '判定中', tone: 'neutral' },
   unknown: { label: '判定未知', tone: 'neutral' }
 }

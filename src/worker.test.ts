@@ -104,6 +104,32 @@ test('prefers recent_all with pending records in order and falls back to recent'
   assert.deepEqual(empty?.recent, [])
 })
 
+test('maps covered verdict to covered while keeping truly unknown verdicts as unknown', () => {
+  const snapshot = toSnapshot({
+    ...apiFixture,
+    quality: {
+      ...apiFixture.quality,
+      recent_all: [
+        {
+          verdict: 'covered', user_turns: 5, assistant_turns: 62,
+          reason_code: 'copyleft_license', reason_label: '开源许可限制，不予采用',
+          reason_hint: '检测到受许可约束的代码，本次不计入通过率。',
+          adoption: '冷静期内', judged_at: '2026-12-31T05:35:50Z', recorded_at: '2026-12-31T05:35:49Z',
+          pre_retract_status: 'covered', retract_token: 'example-token'
+        },
+        { verdict: 'future_verdict', recorded_at: '2026-12-31T05:00:00Z' }
+      ]
+    }
+  })
+  assert.deepEqual(snapshot?.recent[0], {
+    verdict: 'covered', userTurns: 5, assistantTurns: 62,
+    reason: '开源许可限制，不予采用', reasonHint: '检测到受许可约束的代码，本次不计入通过率。',
+    adoption: '冷静期内', judgedAt: Date.parse('2026-12-31T05:35:50Z'), recordedAt: Date.parse('2026-12-31T05:35:49Z')
+  })
+  assert.equal(snapshot?.recent[1].verdict, 'unknown')
+  assert.equal(JSON.stringify(snapshot).includes('example-token'), false)
+})
+
 test('worker reads the default endpoint without credentials, redirects or duplicate concurrent requests', async () => {
   const originalFetch = globalThis.fetch
   const worker = await mountWorker(main)

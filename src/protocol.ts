@@ -1,5 +1,5 @@
 export type RecentRecord = {
-  verdict: 'pass' | 'fail' | 'pending' | 'unknown'
+  verdict: 'pass' | 'fail' | 'covered' | 'pending' | 'unknown'
   userTurns: number | null
   assistantTurns: number | null
   reason: string | null

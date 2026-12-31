@@ -11,6 +11,22 @@ export default defineCheck({
       })
     }
   },
+  covered: {
+    storage: { autoRefresh: false },
+    requests: {
+      'dashboard.read': () => ({
+        ok: true,
+        snapshot: {
+          ...snapshotFixture,
+          recent: [{
+            verdict: 'covered', userTurns: 5, assistantTurns: 62,
+            reason: '开源许可限制，不予采用', reasonHint: '检测到受许可约束的代码，本次不计入通过率。',
+            adoption: '冷静期内', judgedAt: Date.now(), recordedAt: Date.now() - 60_000
+          }]
+        }
+      })
+    }
+  },
   pending: {
     storage: { autoRefresh: false },
     requests: {
