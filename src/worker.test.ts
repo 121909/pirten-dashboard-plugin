@@ -19,6 +19,13 @@ test('keeps only dashboard fields, sorts reason counts and normalizes timestamps
   assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
 })
 
+test('handles absent and invalid spending values from remote dashboards', () => {
+  for (const cost of [undefined, null, '1.25', Infinity, -1]) {
+    assert.equal(toSnapshot({ ...apiFixture, today_cost_usd: cost })?.todayCostUsd, null)
+  }
+  assert.equal(toSnapshot({ ...apiFixture, today_cost_usd: 0 })?.todayCostUsd, 0)
+})
+
 test('preserves zero values and accepts quality standing when summary is absent', () => {
   const snapshot = toSnapshot({
     ok: true,

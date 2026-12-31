@@ -20,7 +20,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 # The plugin starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE))
-from account import account_fields
+from account import account_fields, fetch_today_cost
 
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
 HOST = (os.environ.get("DASH_HOST") or "127.0.0.1") if WORKER_KEY else os.environ.get("DASH_HOST", "127.0.0.1")
@@ -58,7 +58,7 @@ def write_creds(creds: dict) -> None:
     os.chmod(CRED_FILE, 0o600)
 
 
-def fetch_json(path: str, token: str, ua: str) -> tuple[int, dict]:
+def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict]:
     req = urllib.request.Request(
         ORIGIN + path,
         headers={
@@ -70,7 +70,7 @@ def fetch_json(path: str, token: str, ua: str) -> tuple[int, dict]:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")
@@ -144,6 +144,7 @@ def get_data(force: bool = False) -> dict:
         return {"ok": False, "error": f"拉取失败: {msg}"}
 
     payload = {"ok": True, "quality": q, "status": s, "fetched_at": now, "cached": False, **account_fields(q)}
+    payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
     _cache.update(ts=now, data=payload)
     return payload
 

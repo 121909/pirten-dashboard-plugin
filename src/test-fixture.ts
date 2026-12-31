@@ -6,6 +6,7 @@ export const apiFixture = {
   ok: true,
   fetched_at: 1_768_917_600,
   cached: false,
+  today_cost_usd: 1.2345,
   quota_notice: { state: 'clear', status: '额度状态 · 近期无 429 记录' },
   account_tier: {
     name: '新号待首检', status: '生效中', pass_rate_pct: 70, passed: 7, judged: 10,
@@ -45,6 +46,7 @@ export const apiFixture = {
 export const snapshotFixture: DashboardSnapshot = {
   fetchedAt: apiFixture.fetched_at * 1000,
   cached: false,
+  todayCostUsd: apiFixture.today_cost_usd,
   passRate: 87.5,
   passTarget: 90,
   holdTarget: 80,

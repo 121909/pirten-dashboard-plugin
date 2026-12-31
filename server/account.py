@@ -51,6 +51,20 @@ def as_number(value, maximum=2**53 - 1):
     return value if type(value) in (int, float) and 0 <= value <= maximum and math.isfinite(value) else None
 
 
+def fetch_today_cost(fetch_json, *request_args):
+    try:
+        status, response = fetch_json(
+            "/api/v1/usage/dashboard/stats?timezone=Asia%2FShanghai", *request_args, timeout=2
+        )
+    except (OSError, ValueError):
+        return None
+    if status != 200:
+        return None
+    usage = as_dict(as_dict(response).get("data"))
+    actual = as_number(usage.get("today_actual_cost"))
+    return actual if actual is not None else as_number(usage.get("today_cost"))
+
+
 def quota_notice(value):
     quota = as_dict(value)
     status = as_text(quota.get("status"))

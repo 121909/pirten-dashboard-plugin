@@ -34,6 +34,7 @@ export type AccountTier = {
 export type DashboardSnapshot = {
   fetchedAt: number | null
   cached: boolean | null
+  todayCostUsd: number | null
   passRate: number | null
   passTarget: number | null
   holdTarget: number | null

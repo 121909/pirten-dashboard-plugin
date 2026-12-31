@@ -6,7 +6,34 @@ import type { DashboardReply, DashboardSnapshot } from './protocol'
 import { fixtureOnly, snapshotFixture } from './test-fixture'
 
 const autoRefreshSwitch = { type: 'Switch', label: '自动刷新 (30s)' }
+const recentRecords = { type: 'Collapsible', label: '最近记录' }
 const refreshIntervalMs = 30_000
+
+test('shows today’s spending and opens recent records only when requested', async () => {
+  let next = snapshotFixture
+  const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
+  const view = await mount(panel, { host })
+  try {
+    assert.ok(view.find({ text: '今日消费' }))
+    assert.ok(view.find({ text: '$1.2345' }))
+    assert.ok(view.find(recentRecords))
+    assert.match(JSON.stringify(view.tree()), /1 条/)
+    assert.equal(view.find({ text: '采纳 不予采用' }), null)
+    await view.toggle(recentRecords)
+    assert.ok(view.find({ text: '采纳 不予采用' }))
+    await view.toggle(recentRecords)
+    assert.equal(view.find({ text: '采纳 不予采用' }), null)
+
+    next = { ...next, todayCostUsd: null }
+    await view.press({ text: '刷新' })
+    assert.ok(view.find({ text: '今日消费' }))
+    assert.ok(view.find({ text: '—' }))
+    const tree = JSON.stringify(view.tree())
+    assert.ok(tree.lastIndexOf('看板地址') > tree.lastIndexOf('最近记录'))
+  } finally {
+    await view.unmount()
+  }
+})
 
 test('shows the account tier and distinguishes current 429 events from a clear status', async () => {
   let next = snapshotFixture
@@ -41,6 +68,7 @@ test('keeps the snapshot and manual error during a failed automatic retry, then 
   try {
     assert.ok(view.find({ type: 'Heading', text: '87.5%' }))
     assert.ok(view.find({ text: '目标 90%' }))
+    await view.toggle(recentRecords)
     assert.ok(view.find({ text: '采纳 不予采用' }))
     assert.ok(view.find({ text: '轮次 · 用户 2 / 助手 3' }))
     assert.ok(view.find({ text: '免考核' }))
@@ -85,6 +113,7 @@ test('shows a missing reason only for records that have not passed', async () =>
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
   const view = await mount(panel, { host })
   try {
+    await view.toggle(recentRecords)
     assert.equal(view.findAll({ type: 'Badge', text: '通过' }).length, 3)
     assert.ok(view.find({ text: '符合质量要求' }))
     assert.equal(view.find({ text: '原因未提供' }), null)

@@ -1,9 +1,30 @@
 import unittest
+from unittest.mock import Mock
 
-from account import account_fields, account_tier, quota_notice
+from account import account_fields, account_tier, fetch_today_cost, quota_notice
 
 
 class AccountFieldsTests(unittest.TestCase):
+    def test_today_cost_prefers_actual_cost_including_zero(self):
+        fetch = Mock(return_value=(200, {"data": {"today_actual_cost": 0, "today_cost": 3.25}}))
+        self.assertEqual(fetch_today_cost(fetch), 0)
+        fetch.assert_called_once_with("/api/v1/usage/dashboard/stats?timezone=Asia%2FShanghai", timeout=2)
+
+    def test_today_cost_tolerates_missing_fields_and_failed_requests(self):
+        cases = [
+            (200, {"data": {"today_cost": 2.125}}, 2.125),
+            (200, {"data": {"today_actual_cost": "invalid", "today_cost": 2}}, 2),
+            (200, {"data": {"today_actual_cost": -1, "today_cost": True}}, None),
+            (200, {"data": {}}, None),
+            (200, None, None),
+            (503, {}, None),
+        ]
+        for status, response, expected in cases:
+            with self.subTest(status=status, response=response):
+                self.assertEqual(fetch_today_cost(Mock(return_value=(status, response))), expected)
+        for error in (TimeoutError, ValueError):
+            self.assertIsNone(fetch_today_cost(Mock(side_effect=error)))
+
     def test_quota_uses_event_timestamp_history_and_status_wording(self):
         cases = [
             ({"status": "额度状态 · 近期无 429 记录"}, "clear"),

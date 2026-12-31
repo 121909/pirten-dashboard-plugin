@@ -14,6 +14,10 @@ function percent(value: unknown): number | null {
   return typeof value === 'number' && value >= 0 && value <= 100 ? value : null
 }
 
+function usdAmount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
 function text(value: unknown, limit = 100): string | null {
   return typeof value === 'string' ? value.trim().slice(0, limit) || null : null
 }
@@ -82,7 +86,6 @@ function accountTier(value: unknown): AccountTier | null {
   if (!tier) return null
   const name = text(tier.name)
   if (!name) return null
-  const amount = tier.allowance_usd
   return {
     name,
     status: text(tier.status),
@@ -91,7 +94,7 @@ function accountTier(value: unknown): AccountTier | null {
     judged: count(tier.judged),
     concurrency: count(tier.concurrency),
     allowance: text(tier.allowance),
-    allowanceUsd: typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? amount : null,
+    allowanceUsd: usdAmount(tier.allowance_usd),
     compute: text(tier.compute, 500),
     review: text(tier.review),
     benefits: Array.isArray(tier.benefits)
@@ -119,6 +122,7 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
   return {
     fetchedAt: timestamp(data.fetched_at),
     cached: bool(data.cached),
+    todayCostUsd: usdAmount(data.today_cost_usd),
     passRate: percent(summary?.pass_rate_pct) ?? percent(standing.pass_rate),
     passTarget: percent(summary?.pass_percent) ?? percent(standing.pass_percent),
     holdTarget: percent(summary?.hold_percent) ?? percent(standing.hold_percent),

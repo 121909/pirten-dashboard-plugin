@@ -41,6 +41,9 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 
 const percentFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const usdFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+const spendFormat = new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4
+})
 
 const quotaLabels: Record<QuotaNotice['state'], { label: string; tone: Tone }> = {
   clear: { label: '近期无 429', tone: 'success' },
@@ -221,6 +224,10 @@ function Overview({ value }: { value: DashboardSnapshot }) {
       </Grid>
       <Separator />
       <Row justify="between" align="center" wrap>
+        <Text size="sm" weight="semibold">今日消费</Text>
+        <Text size="sm">{value.todayCostUsd == null ? '—' : spendFormat.format(value.todayCostUsd)}</Text>
+      </Row>
+      <Row justify="between" align="center" wrap>
         <Text size="sm" weight="semibold">并发档位 {value.concurrency ?? '—'}</Text>
         {hasRange && <Text muted size="xs">范围 {value.concurrencyMin}–{value.concurrencyMax}</Text>}
       </Row>
@@ -324,15 +331,6 @@ export default function Panel() {
           </Button>
         </Row>
       </Row>
-      <Collapsible title="看板地址">
-        <Stack gap="sm">
-          <Input label="看板基础地址" value={read(addressDraft)} disabled={busy} maxLength={2048} onChange={value => set(addressDraft, value)} />
-          <Button size="sm" variant="outline" disabled={busy} onPress={saveAddress}>保存地址</Button>
-          <Input label="本地服务监听地址" value={read(bindHostDraft)} disabled={busy} maxLength={255} onChange={value => set(bindHostDraft, value)} />
-          <Button size="sm" variant="outline" disabled={busy} onPress={saveBindHost}>保存监听地址</Button>
-          {bindHostHint(read(bindHostDraft)) && <Text muted size="xs">{bindHostHint(read(bindHostDraft))}</Text>}
-        </Stack>
-      </Collapsible>
       {message && (
         <Callout tone="warning">
           <Text>{message}</Text>
@@ -368,14 +366,22 @@ export default function Panel() {
               <KeyValue label="原因统计" items={value.reasons.map(({ label, count }) => ({ label, value: count }))} />
             </Collapsible>
           )}
-          <Stack gap="sm">
-            <Heading level={2}>最近记录</Heading>
+          <Collapsible title="最近记录" description={`${value.recent.length} 条`} defaultOpen={false}>
             {value.recent.length === 0
               ? <EmptyState title="暂无记录" icon="calendar" />
               : value.recent.map((entry, index) => <RecordRow key={index} entry={entry} />)}
-          </Stack>
+          </Collapsible>
         </Stack>
       )}
+      <Collapsible title="看板地址">
+        <Stack gap="sm">
+          <Input label="看板基础地址" value={read(addressDraft)} disabled={busy} maxLength={2048} onChange={value => set(addressDraft, value)} />
+          <Button size="sm" variant="outline" disabled={busy} onPress={saveAddress}>保存地址</Button>
+          <Input label="本地服务监听地址" value={read(bindHostDraft)} disabled={busy} maxLength={255} onChange={value => set(bindHostDraft, value)} />
+          <Button size="sm" variant="outline" disabled={busy} onPress={saveBindHost}>保存监听地址</Button>
+          {bindHostHint(read(bindHostDraft)) && <Text muted size="xs">{bindHostHint(read(bindHostDraft))}</Text>}
+        </Stack>
+      </Collapsible>
     </Box>
   )
 }
