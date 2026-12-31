@@ -29,58 +29,24 @@ export type DashboardSnapshot = {
   recent: RecentRecord[]
 }
 
-export type DashboardError = 'unavailable' | 'http' | 'invalid' | 'need_token' | 'credentials'
+export type DashboardError = 'unavailable' | 'http' | 'invalid' | 'need_token' | 'credentials' | 'timeout' | 'rate_limited'
 
-export type DashboardReply =
+export type Pause = {
+  resume_at: number
+  source: 'retry_after' | 'upstream_reset' | 'beijing_midnight' | 'retry_backoff'
+}
+
+export type DashboardReply = (
   | { ok: true; snapshot: DashboardSnapshot }
   | { ok: false; error: DashboardError }
+) & { polling?: { state: 'paused'; reason: 'rate_limited'; resume_at: number; resume_source: Pause['source'] } }
 
-export type GatewaySnapshot = {
-  graph: import('./routes.js').RouteGraph
-  fetchedAt: number | null
-  cached: boolean | null
-  usableKeyCount: number | null
-  models: { model: string; state: string; candidates: string }[]
-  accounts: {
-    name: string
-    provider: string
-    channel: string | null
-    priority: number | null
-    enabled: boolean | null
-    available: boolean | null
-    allowRouteSkip: boolean | null
-    expiresAt: number | null
-    maxRpm: number | null
-    maxConcurrent: number | null
-    rpmWaitSeconds: number | null
-    lowBalance: string
-    rules: string[]
-    events: { detail: string; at: number | null; resetAt: number | null; guessed: boolean }[]
-  }[]
-  providers: string[]
-  keys: {
-    label: string
-    routes: string[]
-    inFlight: number | null
-    maxConcurrent: number | null
-    usage: string[]
-    limit: string
-  }[]
-}
-
-export type GatewayReply = {
-  snapshot: GatewaySnapshot | null
-  pause: { reason: string; resumeAt: number | null } | null
-}
-
-export type TokenReply =
-  | { ok: true; tokenConfigured: true }
-  | { ok: false; error: DashboardError | 'remote' | 'invalid_token' | 'address_changed' }
+export type TokenReply = { ok: true } | { ok: false; error: 'invalid_token' | 'credentials' }
 
 declare module 'orca' {
   interface PluginRequests {
     'dashboard.read': { output: DashboardReply }
-    'dashboard.gateway': { output: GatewayReply }
-    'dashboard.saveToken': { input: { address: string; token: string }; output: TokenReply }
+    'dashboard.retry': { output: DashboardReply }
+    'dashboard.saveToken': { input: { token: string }; output: TokenReply }
   }
 }

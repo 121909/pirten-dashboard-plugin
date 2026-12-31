@@ -1,156 +1,118 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import {
-  ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost
-} from './address'
-import { openCredentials } from './credentials'
-import { object, toGatewayReply, toSnapshot } from './dashboard'
-import { startLocalServer, type LocalServer } from './local-server'
-import type { DashboardReply, TokenReply } from './protocol'
+import { openCredentials, parseCredentials } from './credentials'
+import { fetchSnapshot, RequestError } from './pirten'
+import type { DashboardReply, DashboardSnapshot, Pause, TokenReply } from './protocol'
+import { savedPause } from './rate-limit'
 
-type Address = NonNullable<ReturnType<typeof parseAddress>>
-type ServiceReply =
-  | { ok: true; body: unknown }
-  | { ok: false; error: 'unavailable' | 'http' | 'invalid'; status?: number }
-
-const TOKEN_ERROR = /(?:invalid|expired|missing)\s+(?:access\s+)?token\b|\btoken\b.{0,24}\b(?:invalid|expired|required|missing)\b|(?:未配置|已失效|无效).{0,24}token|token.{0,24}(?:未配置|已失效|无效)/iu
-
-function needsToken(body: unknown): boolean {
-  const data = object(body)
-  return data?.need_token === true
-    || (data?.ok === false && typeof data.error === 'string' && TOKEN_ERROR.test(data.error))
-}
-
-async function requestService(
-  origin: string, signal: AbortSignal, server?: LocalServer, token?: string, resource: 'data' | 'gateway' = 'data'
-): Promise<ServiceReply> {
-  let response: Response
-  try {
-    const timeout = resource === 'gateway' ? 12_000 : token !== undefined ? 110_000 : server ? 85_000 : 5_000
-    response = await fetch(`${origin}/api/${token === undefined ? resource : 'token'}`, {
-      method: token === undefined ? 'GET' : 'POST',
-      headers: token === undefined ? server?.headers : { ...server?.headers, 'Content-Type': 'application/json' },
-      body: token === undefined ? undefined : JSON.stringify({ token }),
-      credentials: 'omit',
-      redirect: 'error',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)])
-    })
-  } catch {
-    return { ok: false, error: 'unavailable' }
-  }
-  if (!response.ok && (resource === 'gateway' || response.status !== 401)) {
-    return { ok: false, error: 'http', status: response.status }
-  }
-
-  try {
-    const body: unknown = await response.json()
-    if (response.ok || needsToken(body)) return { ok: true, body }
-  } catch {
-    if (response.ok) return { ok: false, error: 'invalid' }
-  }
-  return { ok: false, error: 'http', status: response.status }
-}
-
+const pauseKey = 'pirtenPollingPause'
+const now = () => Date.now() / 1000
 let shutdown: (() => Promise<void>) | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
   const lifetime = new AbortController()
-  let owned: LocalServer | undefined
   let credentials: Awaited<ReturnType<typeof openCredentials>> | undefined
+  let pause: Pause | null = null
+  let initialized = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let last: DashboardSnapshot | null = null
+  let failure: { reply: DashboardReply; until: number } | null = null
   let pending = Promise.resolve()
   let inFlight: Promise<DashboardReply> | undefined
 
-  function run<T>(action: () => Promise<T>): Promise<T> {
+  function run<Result>(action: () => Promise<Result>): Promise<Result> {
     const result = pending.then(action)
     pending = result.then(() => undefined, () => undefined)
     return result
   }
 
-  async function getConfig(): Promise<{ address: Address; bindHost: string }> {
-    const [savedAddress, savedBindHost] = await Promise.all([
-      orca.storage.get(ADDRESS_KEY), orca.storage.get(BIND_HOST_KEY)
-    ])
-    const address = parseAddress(savedAddress) ?? parseAddress(DEFAULT_ADDRESS)!
-    const bindHost = parseBindHost(savedBindHost) ?? DEFAULT_BIND_HOST
-    return { address, bindHost }
+  function schedule() {
+    clearTimeout(timer)
+    if (!pause || lifetime.signal.aborted) return
+    timer = setTimeout(() => {
+      if (pause && pause.resume_at > now()) schedule()
+      else void read()
+    }, Math.min(60000, Math.max(1, Math.ceil((pause.resume_at - now()) * 1000))))
   }
 
-  async function changeServer(address: Address, bindHost: string): Promise<void> {
-    // Compare only the port: owned.origin may hold a non-loopback probe URL.
-    if (owned && (owned.bindHost !== bindHost || !owned.running()
-      || new URL(owned.origin).port !== new URL(address.origin).port)) {
-      await owned.stop()
-      owned = undefined
-    }
+  async function setPause(next: Pause | null) {
+    pause = next
+    schedule()
+    if (next) await orca.storage.set(pauseKey, next)
+    else await orca.storage.delete(pauseKey)
   }
 
-  async function connect(address: Address): Promise<ServiceReply> {
-    const bindHost = parseBindHost(await orca.storage.get(BIND_HOST_KEY)) ?? DEFAULT_BIND_HOST
-    await changeServer(address, bindHost)
-    const reply = await requestService(owned?.origin ?? address.origin, lifetime.signal, owned)
-    if (reply.ok || reply.error !== 'unavailable' || owned || !address.localPort || lifetime.signal.aborted) return reply
+  function paused(limit: Pause): DashboardReply {
+    const polling = { state: 'paused', reason: 'rate_limited', resume_at: limit.resume_at, resume_source: limit.source } as const
+    return last ? { ok: true, snapshot: { ...last, cached: true }, polling } : { ok: false, error: 'rate_limited', polling }
+  }
 
+  async function load(retry: boolean): Promise<DashboardReply> {
     credentials ??= await openCredentials(orca)
-    owned = await startLocalServer(address.origin, address.localPort, credentials.value, lifetime.signal, bindHost)
-    if (!owned) return reply
-    return requestService(owned.origin, lifetime.signal, owned)
-  }
-
-  async function readDashboard(): Promise<DashboardReply> {
-    try {
-      const reply = await connect((await getConfig()).address)
-      if (!reply.ok) return { ok: false, error: reply.error }
-      if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
-      if (needsToken(reply.body)) return { ok: false, error: 'need_token' }
-      const snapshot = toSnapshot(reply.body)
-      return snapshot ? { ok: true, snapshot } : { ok: false, error: 'invalid' }
-    } catch {
-      return { ok: false, error: 'credentials' }
+    const creds = parseCredentials(credentials.value)
+    if (!creds) return { ok: false, error: 'need_token' }
+    if (!initialized) {
+      pause = savedPause(await orca.storage.get(pauseKey))
+      initialized = true
+      schedule()
     }
-  }
-
-  async function saveToken(input: { address: string; token: string }): Promise<TokenReply> {
-    if (typeof input?.token !== 'string' || !input.token.trim() || input.token.length > 16_384) {
-      return { ok: false, error: 'invalid_token' }
+    if (pause && !retry && pause.resume_at > now()) return paused(pause)
+    if (!pause) {
+      if (failure && now() < failure.until) return failure.reply
+      if (last?.fetchedAt && Date.now() - last.fetchedAt < 20000) return { ok: true, snapshot: { ...last, cached: true } }
     }
     try {
-      const config = await getConfig()
-      if (!config.address.localPort) return { ok: false, error: 'remote' }
-      if (config.address.origin !== input.address) return { ok: false, error: 'address_changed' }
-      await changeServer(config.address, config.bindHost)
-      if (!owned) {
-        const discovered = await connect(config.address)
-        if (!discovered.ok) return { ok: false, error: discovered.error }
-        if (!needsToken(discovered.body) && !toSnapshot(discovered.body)) return { ok: false, error: 'invalid' }
+      const snapshot = await fetchSnapshot(creds, lifetime.signal, credentials.save)
+      if (pause) await setPause(null)
+      failure = null
+      last = snapshot
+      return { ok: true, snapshot }
+    } catch (error) {
+      if (error instanceof RequestError && error.pause) {
+        await setPause(error.pause)
+        return paused(error.pause)
       }
-      const reply = await requestService(owned?.origin ?? config.address.origin, lifetime.signal, owned, input.token.trim())
-      if (!reply.ok) return { ok: false, error: reply.status === 400 ? 'invalid_token' : reply.error }
-      if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
-      if (needsToken(reply.body)) return { ok: false, error: 'need_token' }
-      return object(reply.body)?.ok === true
-        ? { ok: true, tokenConfigured: true }
-        : { ok: false, error: 'invalid' }
-    } catch {
-      return { ok: false, error: 'credentials' }
+      const code = error instanceof RequestError ? error.code : 'credentials'
+      if (pause) {
+        if (pause.resume_at <= now()) await setPause({ resume_at: now() + 60, source: 'retry_backoff' })
+        else schedule()
+        if (code === 'need_token' || code === 'credentials') return { ok: false, error: code, polling: paused(pause).polling }
+        return paused(pause)
+      }
+      failure = { reply: { ok: false, error: code }, until: now() + 60 }
+      return failure.reply
     }
   }
 
-  orca.panels.handle('dashboard.read', () => {
-    inFlight ??= run(readDashboard).finally(() => { inFlight = undefined })
+  function read(retry = false): Promise<DashboardReply> {
+    if (!inFlight) {
+      const current = run(() => load(retry)).catch((): DashboardReply => ({ ok: false, error: 'credentials' }))
+      inFlight = current
+      void current.finally(() => { if (inFlight === current) inFlight = undefined })
+    }
     return inFlight
+  }
+
+  orca.panels.handle('dashboard.read', () => read())
+  orca.panels.handle('dashboard.retry', () => read(true))
+  orca.panels.handle('dashboard.saveToken', input => {
+    const creds = parseCredentials(input?.token)
+    if (!creds) return { ok: false, error: 'invalid_token' } as const
+    inFlight = undefined
+    return run(async (): Promise<TokenReply> => {
+      try {
+        credentials ??= await openCredentials(orca)
+        await credentials.save(creds)
+        last = failure = null
+        return { ok: true }
+      } catch {
+        return { ok: false, error: 'credentials' }
+      }
+    })
   })
-  orca.panels.handle('dashboard.gateway', async () => {
-    const { address, bindHost } = await getConfig()
-    const server = owned?.running() && address.localPort && owned.bindHost === bindHost
-      && new URL(owned.origin).port === new URL(address.origin).port ? owned : undefined
-    const reply = await requestService(server?.origin ?? address.origin, lifetime.signal, server, undefined, 'gateway')
-    return reply.ok ? toGatewayReply(reply.body) : toGatewayReply(null, reply.status)
-  })
-  orca.panels.handle('dashboard.saveToken', input => run(() => saveToken(input)))
   shutdown = async () => {
     lifetime.abort()
-    await owned?.stop()
+    clearTimeout(timer)
     await pending
-    await owned?.stop()
   }
 }
 
