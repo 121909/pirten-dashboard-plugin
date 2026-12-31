@@ -1,7 +1,7 @@
 type RouteNode = { id: string; label: string; state: string; parent?: string }
 export type RouteGraph = {
   columns: RouteNode[][]
-  edges: { from: string; to: string; active: boolean; state: string }[]
+  edges: { from: string; to: string; active: boolean; state: string; noteIndices: number[] }[]
   notes: string[]
 }
 export const orderKey: string

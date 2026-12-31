@@ -38,6 +38,25 @@ test('gateway SVG, grouping, masking, scoped flow and saved order survive reopen
     assert.match(doc.querySelector('#routes summary')!.textContent!, /exa\*\*\* · 3 个账号 · 可用 3 · 低余额 1 · 冷却 1/)
     assert.equal(doc.querySelectorAll('path.route-edge').length, 6)
     assert.equal(doc.querySelectorAll('path.flow').length, 2)
+    const graph = doc.querySelector('#graph')!
+    const style = graph.querySelector('style')!.textContent!
+    assert.match(style, /\.route-edge \{[^}]*stroke:var\(--line\);stroke-width:1\.2/)
+    assert.equal(/(?:\.route-edge|\.unavailable rect) \{[^}]*(dash|animation)/.test(style), false)
+    assert.match(style, /\.unavailable rect \{fill:color-mix/)
+    assert.match(style, /\.flow \{[^}]*stroke:var\(--flow\);stroke-width:3;stroke-dasharray:/)
+    assert.match(style, /prefers-reduced-motion:no-preference\) \{\s*\.route-map \.flow \{animation:route-flow/)
+    assert.match(style, /@keyframes route-flow .*stroke-dashoffset:-/)
+    for (const label of ['实线 = 参与本路由', '蓝色流动 = 有请求在途', '可用', '低余额', '429 冷却', '不可用', '未知', '按 Key 允许范围推断，并非实际命中']) assert.ok(graph.textContent!.includes(label))
+    graph.querySelectorAll('path.route-edge').forEach(edge => {
+      const active = edge.classList.contains('flow')
+      const marker = active ? 'flow-arrow' : 'route-arrow'
+      assert.ok(graph.querySelector(`marker#${marker} polygon`))
+      assert.equal(edge.getAttribute('marker-end'), `url(#${marker})`)
+      assert.match(edge.querySelector('title')!.textContent!, active ? / → .*有请求在途.*Key #2 在途 2，按模型名单$/ : / → .*未推断到在途请求$/)
+      if (!active) assert.equal(/dash|animation|flow/.test(edge.outerHTML), false)
+    })
+    assert.match(graph.querySelector('path.flow[data-to^="a-"] title')!.textContent!, /example → abc\*\*\*/)
+    for (const name of names.slice(1)) assert.equal(graph.outerHTML.includes(name), false)
     const nodes = doc.querySelectorAll<SVGGElement>('[data-node^="a-"]')
     const statuses = ['candidate', 'low', 'limited', 'unavailable']
     nodes.forEach((node, index) => assert.ok(node.classList.contains(statuses[index])))

@@ -58,6 +58,9 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
   const left = focus.map(label => ({ id: nodeId('m', label), label, state: 'unknown' }))
   if (others.size) left.push({ id: 'm-other', label: `其他模型 · ${others.size}`, state: 'unknown' })
   const center = [], right = [], edges = []
+  const addEdge = (from, to, state, matches) => {
+    edges.push({ from, to, state, active: matches.size > 0, noteIndices: [...matches] })
+  }
   const unknownGroups = new Set()
   const now = data.fetched_at ?? Date.now() / 1000
   for (const [provider, names] of mapping) {
@@ -74,16 +77,15 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
         cooling: !!cooling.length, available: !disabled && account.available === true,
         label: maskAccount(text(account.name), data.accountNamesMasked === true), state }
       right.push(node)
-      return [{ account, node, disabled, cooling, low, ref }]
+      return [{ account, node, disabled, cooling, low, ref, matches: new Set() }]
     })
-    const outgoing = new Set()
     const incoming = new Map()
     for (const name of names) {
       const model = models.find(item => item.model === name)
       const source = left[focus.includes(name) ? focus.indexOf(name) : focus.length].id
-      if (!incoming.has(source)) incoming.set(source, { from: source, to: id, active: false, states: [] })
+      if (!incoming.has(source)) incoming.set(source, { matches: new Set(), states: [] })
       const edge = incoming.get(source)
-      for (const { account, node, disabled, cooling, low, ref } of group) {
+      for (const { account, matches, disabled, cooling, low, ref } of group) {
         const candidate = rows(model?.accounts).find(item => ref && item.id === ref)
         const limited = cooling.some(event => event.model === name || event.scope === 'account' || !event.model)
         const state = disabled || candidate?.state === 'unavailable' ? 'unavailable'
@@ -91,7 +93,7 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
           : (candidate?.state ?? (account.available === true ? 'candidate' : 'unknown'))
         edge.states.push(state)
         if (state === 'unavailable' || state === 'limited') continue
-        for (const key of keys) {
+        for (const [index, key] of keys.entries()) {
           if (!permits(key, 'Model', [name]) || !permits(key, 'Provider', [provider]) || !permits(key, 'Account', [ref])) continue
           if (list(key.allowedRoutingGroups).length) {
             if (!Array.isArray(account.routingGroups)) {
@@ -100,16 +102,14 @@ export function buildGraph(data, text = value => typeof value === 'string' && va
             }
             if (!permits(key, 'RoutingGroup', account.routingGroups)) continue
           }
-          edge.active = true
-          outgoing.add(node.id)
+          edge.matches.add(index)
+          matches.add(index)
         }
       }
     }
-    for (const edge of incoming.values()) {
-      edges.push({ from: edge.from, to: id, active: edge.active, state: best(edge.states) })
-    }
+    for (const [source, edge] of incoming) addEdge(source, id, best(edge.states), edge.matches)
     if (names.size) {
-      for (const { node } of group) edges.push({ from: id, to: node.id, active: outgoing.has(node.id), state: node.state })
+      for (const { node, matches } of group) addEdge(id, node.id, node.state, matches)
     }
     center.push({ id, label: provider, state: best([...incoming.values()].flatMap(edge => edge.states)) })
   }
@@ -136,29 +136,33 @@ export function accountGroups(graph, accounts) {
 }
 
 const graphStyle = `
-  .route-map {font-size:12px;line-height:1.6;min-width:0;margin:8px 0;--flow:var(--accent,#3989f7)}
+  .route-map {font-size:12px;line-height:1.6;min-width:0;margin:8px 0;background:var(--card);--line:#8c93a2;--flow:var(--accent,#3989f7)}
   .route-map .candidate {--state:#18aa79}
   .route-map .limited {--state:#ec5766}
   .route-map .low {--state:#e2a022}
-  .route-map .unavailable {--state:#8c93a2}
+  .route-map .unavailable {--state:var(--line)}
   .route-map .unknown {--state:#9981df}
-  .route-map .legend {display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
+  .route-map .legend,.route-map .edge-legend {display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
   .route-map .legend span:before {content:'';display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--state);margin-right:4px}
   .route-map .legend button {margin-left:auto;padding:3px 7px}
+  .route-map .edge-legend span:before {content:'';display:inline-block;width:22px;vertical-align:middle;border-top:1px solid var(--line);margin-right:4px}
+  .route-map .edge-legend span:last-child:before {border-top:3px dashed var(--flow)}
   .route-map .viewport {overflow-x:auto}
   .route-map svg {display:block;width:100%;min-width:314px;max-width:590px;margin:2px auto;user-select:none}
   .route-map text {font-size:12px;fill:currentColor;pointer-events:none;text-anchor:middle}
   .route-map .route-node {touch-action:none;cursor:grab;outline:none}
   .route-map .route-node rect {fill:var(--card);stroke:var(--state);stroke-width:1.4;touch-action:none}
-  .route-map .unavailable rect {stroke-dasharray:4 2}
+  .route-map .unavailable rect {fill:color-mix(in srgb,var(--state) 26%,var(--card))}
   .route-map .route-node:is(:focus-visible,:hover,.moving) rect {stroke-width:2.5}
   .route-map .moving {cursor:grabbing}
-  .route-map .route-edge {fill:none;stroke:var(--state);stroke-width:1.5;opacity:.58}
-  .route-map .flow {stroke:var(--flow);stroke-width:2.4;opacity:1;stroke-dasharray:6 4}
+  .route-map .route-edge {fill:none;stroke:var(--line);stroke-width:1.2;pointer-events:stroke}
+  .route-map .flow {stroke:var(--flow);stroke-width:3;stroke-dasharray:7 5}
+  .route-map #route-arrow {fill:var(--line)}
+  .route-map #flow-arrow {fill:var(--flow)}
   @media (prefers-reduced-motion:no-preference) {
-    .route-map .flow {animation:route-flow .75s linear infinite}
+    .route-map .flow {animation:route-flow .8s linear infinite}
   }
-  @keyframes route-flow {to {stroke-dashoffset:-20}}
+  @keyframes route-flow {to {stroke-dashoffset:-24}}
   .route-map .scope {color:var(--flow);font-weight:600}
 `
 
@@ -174,21 +178,29 @@ export function renderGraph(root, graph, order, save) {
   const height = 28 + Math.max(...columns.map(items => items.length)) * 41
   const centers = [58, 211, 352], widths = [110, 106, 86]
   const nodes = columns.flat()
+  const labels = new Map(nodes.map(node => [node.id, node.label]))
   const position = new Map()
   const path = edge => {
     const start = position.get(edge.from), end = position.get(edge.to)
-    const left = start.center + start.width / 2, right = end.center - end.width / 2
+    const left = start.center + start.width / 2, right = end.center - end.width / 2 - 8
     const mid = (left + right) / 2
-    return `M${left} ${start.top} C${mid} ${start.top} ${mid} ${end.top} ${right} ${end.top}`
+    const top = end.top + start.offset
+    return `M${left} ${start.top} C${mid} ${start.top} ${mid} ${top} ${right} ${top}`
   }
   const step = items => (height - 28) / items.length
   const row = (items, index) => 25 + step(items) * (index + .5)
   function layout() {
     columns.forEach((items, column) => items.forEach((node, index) => {
-      position.set(node.id, { center: centers[column], width: widths[column], top: row(items, index), column })
+      const offset = column === 0 ? (index - (items.length - 1) / 2) * 7 : 0
+      position.set(node.id, { center: centers[column], width: widths[column], top: row(items, index), column, offset })
     }))
   }
   layout()
+  const edgeSvg = edge => {
+    const status = edge.active ? `有请求在途（按 Key 允许范围推断）：${edge.noteIndices.map(index => graph.notes[index]).join('；')}` : '参与本路由，未推断到在途请求'
+    const title = escapeHtml(`${labels.get(edge.from)} → ${labels.get(edge.to)} · ${status}`)
+    return `<path class="route-edge${edge.active ? ' flow' : ''}" marker-end="url(#${edge.active ? 'flow' : 'route'}-arrow)" data-from="${edge.from}" data-to="${edge.to}" d="${path(edge)}"><title>${title}</title></path>`
+  }
   const transform = ({ center, top }) => `translate(${center} ${top})`
   const nodeSvg = node => {
     const point = position.get(node.id)
@@ -205,11 +217,13 @@ export function renderGraph(root, graph, order, save) {
   root.innerHTML = `<div class="route-map"><style>${graphStyle}</style>
     <div class="legend">${Object.entries(states).map(([state, label]) => `<span class="${state}">${label}</span>`).join('')}
       <button type="button">恢复默认顺序</button></div>
+    <div class="edge-legend"><span>实线 = 参与本路由</span><span>蓝色流动 = 有请求在途</span></div>
     <div class="viewport"><svg viewBox="0 0 398 ${height}" aria-label="模型、Provider 与上游账号路由连线图">
+      <defs>${['route', 'flow'].map(type => `<marker id="${type}-arrow" markerUnits="userSpaceOnUse" markerWidth="7" markerHeight="7" refX="0" refY="3.5"><polygon points="0,0 7,3.5 0,7"/></marker>`).join('')}</defs>
       ${['模型', 'Provider', '上游账号'].map((label, index) => `<text x="${centers[index]}" y="17" font-weight="600">${label}</text>`).join('')}
-      ${graph.edges.map(edge => `<path class="route-edge ${edge.state}${edge.active ? ' flow' : ''}" data-from="${edge.from}" data-to="${edge.to}" d="${path(edge)}"/>`).join('')}
+      ${graph.edges.map(edgeSvg).join('')}
       ${nodes.map(nodeSvg).join('')}</svg></div>
-    <div>连线表示参与本路由 · 蓝色流动表示有请求在途（按 Key 允许范围推断，并非实际命中）。</div>
+    <div>在途按 Key 允许范围推断，并非实际命中。</div>
     <div class="scope">${graph.notes.map(escapeHtml).join('；') || '当前无在途请求'}</div>
     <div class="muted">拖动或按 ↑ ↓ 调整列内顺序，账号限同一 Provider 内。</div></div>`
   const svg = root.querySelector('svg')
