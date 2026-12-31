@@ -71,6 +71,7 @@
   </div>
 </header>
 <div id="err"></div>
+<div id="pollingNotice" class="notice warn" role="status" hidden></div>
 <div id="tokenBox" style="display:none;margin-bottom:14px" class="card">
   <div style="font-weight:600;margin-bottom:6px">更新登录 Token（纯 HTTP 拉取，无需开着浏览器）</div>
   <div class="muted" style="margin-bottom:8px">
@@ -138,20 +139,49 @@ function stripDot(r) {
   return `<span class="dot ${cls}" title="${esc(title)}" style="background:${bg}">${mark}</span>`;
 }
 
+let inFlight = false;
+function showResponse(d) {
+  const paused = d.polling?.state === 'paused';
+  const notice = $('pollingNotice');
+  notice.hidden = !paused;
+  $('refresh').textContent = paused ? '重试 / 恢复' : '立即刷新';
+  $('err').style.display = 'none';
+  if (paused) {
+    const when = new Date(d.polling.resume_at * 1000).toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour12: false
+    });
+    const text = '已暂停上游刷新 · 请求受限或额度用尽';
+    const detail = d.cached ? '正在显示上次成功的数据' : '暂无可显示的缓存数据';
+    const message = [text, '预计恢复（北京时间）' + when, detail].join(' · ');
+    if (notice.textContent !== message) notice.textContent = message;
+    if (d.ok) render(d);
+    else $('updated').textContent = '等待恢复';
+    return;
+  }
+  if (!d.ok) {
+    $('err').style.display = 'block';
+    $('err').textContent = d.error || '暂无可显示的数据';
+    if (d.need_token) $('tokenBox').style.display = 'block';
+    return;
+  }
+  $('tokenBox').style.display = 'none';
+  render(d);
+}
+
 async function load(force) {
+  if (inFlight) return;
+  inFlight = true;
+  $('refresh').disabled = true;
   try {
-    const r = await fetch('/api/data' + (force ? '?refresh=1' : ''));
-    const d = await r.json();
-    if (!d.ok) {
-      $('err').style.display = 'block'; $('err').textContent = d.error;
-      if (d.need_token) $('tokenBox').style.display = 'block';
-      return;
-    }
-    $('err').style.display = 'none';
-    $('tokenBox').style.display = 'none';
-    render(d);
+    const r = force && !$('pollingNotice').hidden
+      ? await fetch('/api/polling/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' } })
+      : await fetch('/api/data' + (force ? '?refresh=1' : ''));
+    showResponse(await r.json());
   } catch (e) {
     $('err').style.display = 'block'; $('err').textContent = '看板服务连接失败: ' + e;
+  } finally {
+    inFlight = false;
+    $('refresh').disabled = false;
   }
 }
 
@@ -255,7 +285,7 @@ function render(d) {
     <span class="warn">提示：当前最大失分是「助手回复轮数不足」和「有效提问轮数不足」，会话开太短或你只问一句就结束最容易判 fail。</span>
   `;
 
-  $('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + (d.cached ? '（缓存）' : '');
+  $('updated').textContent = '更新于 ' + new Date(d.fetched_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) + (d.cached ? '（缓存）' : '');
 }
 
 $('refresh').onclick = () => load(true);
@@ -265,7 +295,11 @@ $('tokSave').onclick = async () => {
   if (raw.startsWith('{')) { try { const j = JSON.parse(raw); body = { token: j.token || j.auth_token, ua: j.ua, rt: j.rt || j.refresh_token }; } catch(e){} }
   const r = await fetch('/api/token', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
   const d = await r.json();
-  if (d.ok) { $('tokInput').value = ''; render(d); } else { alert(d.error || '保存失败'); }
+  if (d.ok || d.polling?.state === 'paused') {
+    $('tokInput').value = '';
+    $('tokenBox').style.display = 'none';
+    showResponse(d);
+  } else { alert(d.error || '保存失败'); }
 };
 setInterval(() => { if ($('auto').checked) load(false); }, 30000);
 load(false);

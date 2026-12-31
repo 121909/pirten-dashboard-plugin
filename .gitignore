@@ -28,3 +28,4 @@ local-config/
 Thumbs.db
 node_modules/
 .orca/
+/.test-private/
