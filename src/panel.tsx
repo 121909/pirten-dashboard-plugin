@@ -6,7 +6,7 @@ import {
 import {
   ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost
 } from './address'
-import type { AccountTier, DashboardSnapshot, QuotaNotice, RecentRecord, TokenReply } from './protocol'
+import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 
 const snapshot = atom<DashboardSnapshot | null>(null)
 const loading = atom(false)
@@ -40,18 +40,9 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 })
 
 const percentFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
-const usdFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 const spendFormat = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4
 })
-
-const quotaLabels: Record<QuotaNotice['state'], { label: string; tone: Tone }> = {
-  clear: { label: '近期无 429', tone: 'success' },
-  triggered: { label: '触发 429', tone: 'warning' },
-  historical: { label: '历史 429', tone: 'neutral' },
-  restricted: { label: '额度受限', tone: 'danger' },
-  unknown: { label: '状态待确认', tone: 'neutral' }
-}
 
 const standingLabels = new Map([
   ['exempt', '免考核'], ['good', '正常'], ['active', '正常'],
@@ -236,46 +227,6 @@ function Overview({ value }: { value: DashboardSnapshot }) {
   )
 }
 
-function QuotaStatus({ value }: { value: QuotaNotice }) {
-  const { label, tone } = quotaLabels[value.state]
-  return (
-    <Box background="card" border padding="md" radius="md" gap="xs">
-      <Row justify="between" align="center" wrap>
-        <Text weight="semibold">额度状态</Text>
-        <Badge tone={tone}>{label}</Badge>
-      </Row>
-      {value.status && <Text size="sm">{value.status}</Text>}
-      {value.title && <Text size="sm">{value.title}</Text>}
-      {value.at !== null && <Text muted size="xs">记录于 {dateFormat.format(value.at)}</Text>}
-      {value.recovery && <Text size="sm">恢复 · {value.recovery}</Text>}
-    </Box>
-  )
-}
-
-function TierStatus({ value }: { value: AccountTier }) {
-  const hasCounts = value.passed !== null && value.judged !== null
-  const rate = [value.passRate !== null ? displayPercent(value.passRate) : null,
-    hasCounts ? `(${value.passed}/${value.judged})` : null].filter(Boolean).join(' ')
-  const allowance = [value.allowance, value.allowanceUsd !== null ? usdFormat.format(value.allowanceUsd) : null]
-    .filter(Boolean).join(' · ')
-  return (
-    <Box background="card" border padding="md" radius="md" gap="xs">
-      <Row justify="between" align="center" wrap>
-        <Text weight="semibold">账号档位 · {value.name}</Text>
-        {value.status && <Badge tone="neutral">{value.status}</Badge>}
-      </Row>
-      {rate && <Text size="sm">近 50 条通过率 {rate}</Text>}
-      {value.concurrency !== null && <Text size="sm">并发上限 {value.concurrency}</Text>}
-      {allowance && <Text size="sm">{allowance}</Text>}
-      {value.compute && <Text muted size="xs">{value.compute}</Text>}
-      {value.review && <Text muted size="xs">{value.review}</Text>}
-      {value.benefits.length > 0 && (
-        <Text muted size="xs">{[value.benefitsLabel, ...value.benefits].filter(Boolean).join(' · ')}</Text>
-      )}
-    </Box>
-  )
-}
-
 function RecordRow({ entry }: { entry: RecentRecord }) {
   const verdict = verdictLabels[entry.verdict]
   const reason = entry.reason || (entry.verdict === 'pass' ? null : '原因未提供')
@@ -360,8 +311,6 @@ export default function Panel() {
       {value && (
         <Stack gap="md">
           {value.fetchedAt !== null && <Text muted size="xs">获取于 {dateFormat.format(value.fetchedAt)}</Text>}
-          {value.quotaNotice && <QuotaStatus value={value.quotaNotice} />}
-          {value.accountTier && <TierStatus value={value.accountTier} />}
           <Overview value={value} />
           {value.reasons.length > 0 && (
             <Collapsible title="原因统计">

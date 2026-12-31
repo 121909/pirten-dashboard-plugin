@@ -35,31 +35,6 @@ test('shows today’s spending and opens recent records only when requested', as
   }
 })
 
-test('shows the account tier and distinguishes current 429 events from a clear status', async () => {
-  let next = snapshotFixture
-  const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
-  const view = await mount(panel, { host })
-  try {
-    assert.ok(view.find({ type: 'Badge', text: '近期无 429' }))
-    assert.ok(view.find({ text: '账号档位 · 新号待首检' }))
-    assert.ok(view.find({ text: '近 50 条通过率 70% (7/10)' }))
-    assert.ok(view.find({ text: '并发上限 1' }))
-    assert.ok(view.find({ text: '首检前继承原额度和并发 · $8.00' }))
-    assert.ok(view.find({ text: '已解锁 · 常规模型' }))
-
-    next = { ...next, quotaNotice: {
-      state: 'triggered', status: '额度状态 · 近期触发 429', title: '额度已耗尽',
-      recovery: '次日恢复', at: null
-    }, accountTier: null }
-    await view.press({ text: '刷新' })
-    assert.ok(view.find({ type: 'Badge', text: '触发 429' }))
-    assert.ok(view.find({ text: '恢复 · 次日恢复' }))
-    assert.equal(view.find({ text: '账号档位 · 新号待首检' }), null)
-  } finally {
-    await view.unmount()
-  }
-})
-
 test('keeps the snapshot and manual error during a failed automatic retry, then displays recovery', async ({ mock }) => {
   mock.timers.enable({ apis: ['setInterval'] })
   let next: DashboardReply = { ok: true, snapshot: snapshotFixture }

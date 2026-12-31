@@ -7,13 +7,6 @@ export const apiFixture = {
   fetched_at: 1_768_917_600,
   cached: false,
   today_cost_usd: 1.2345,
-  quota_notice: { state: 'clear', status: '额度状态 · 近期无 429 记录' },
-  account_tier: {
-    name: '新号待首检', status: '生效中', pass_rate_pct: 70, passed: 7, judged: 10,
-    concurrency: 1, allowance: '首检前继承原额度和并发', allowance_usd: 8,
-    compute: 'GPT 新会话优先使用旗舰主力算力池 · 满载时自动切入备用算力池',
-    review: '尚未进入复核', benefits: ['常规模型'], benefits_label: '已解锁'
-  },
   session_cookie: fixtureOnly,
   quality: {
     summary: {
@@ -59,13 +52,6 @@ export const snapshotFixture: DashboardSnapshot = {
   concurrencyMax: 5,
   standing: 'exempt',
   suspended: false,
-  quotaNotice: { state: 'clear', status: '额度状态 · 近期无 429 记录', title: null, at: null, recovery: null },
-  accountTier: {
-    name: '新号待首检', status: '生效中', passRate: 70, passed: 7, judged: 10,
-    concurrency: 1, allowance: '首检前继承原额度和并发', allowanceUsd: 8,
-    compute: 'GPT 新会话优先使用旗舰主力算力池 · 满载时自动切入备用算力池',
-    review: '尚未进入复核', benefits: ['常规模型'], benefitsLabel: '已解锁'
-  },
   reasons: [
     { label: '达到质量要求', count: 7 },
     { label: '轮次不足', count: 1 }
