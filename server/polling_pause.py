@@ -48,7 +48,7 @@ def _number(value):
     return number if math.isfinite(number) and number >= 0 else None
 
 
-def _timestamp(value):
+def normalize_timestamp(value):
     number = _number(value)
     if number is not None:
         return number / 1000 if number >= 1e12 else number
@@ -71,7 +71,7 @@ def _retry_after(value, now):
     number = _number(value)
     if number is not None:
         return now + max(1, number)
-    return _timestamp(value)
+    return normalize_timestamp(value)
 
 
 def _error_objects(payload, status):
@@ -100,7 +100,7 @@ def _is_limited(objects, status):
     return False
 
 
-def rate_limit(status, payload, response_headers, now):
+def rate_limit(status, payload, response_headers, now, *, fallback_seconds=None):
     objects = _error_objects(payload, status)
     if status != 429 and not _is_limited(objects, status):
         return None
@@ -112,17 +112,19 @@ def rate_limit(status, payload, response_headers, now):
         for key in ("retry_after", "retryAfter"):
             hints.append(("retry_after", _retry_after(obj.get(key), now)))
     hints.extend([
-        ("upstream_reset", _timestamp(response_headers.get("X-RateLimit-Reset"))),
+        ("upstream_reset", normalize_timestamp(response_headers.get("X-RateLimit-Reset"))),
         ("upstream_reset", _retry_after(response_headers.get("RateLimit-Reset"), now)),
     ])
     for obj in objects:
         for key in ("reset_at", "resetAt", "reset_time", "resetTime", "quota_reset_at", "quotaResetAt",
                     "rate_limit_reset", "resume_at"):
-            hints.append(("upstream_reset", _timestamp(obj.get(key))))
+            hints.append(("upstream_reset", normalize_timestamp(obj.get(key))))
     for source, resume_at in hints:
         if resume_at is not None and now < resume_at <= MAX_TIMESTAMP:
             return RateLimit(resume_at, source)
 
+    if fallback_seconds is not None:
+        return RateLimit(now + fallback_seconds, "retry_backoff")
     tomorrow = datetime.fromtimestamp(now, BEIJING) + timedelta(days=1)
     return RateLimit(tomorrow.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(), "beijing_midnight")
 

@@ -56,6 +56,11 @@
   #accountDetails:not(:empty) { display: grid; gap: 12px; margin-bottom: 14px; }
   #accountDetails .card { overflow-wrap: anywhere; }
   #accountDetails p { margin: 5px 0 0; }
+  #gateway { margin-bottom: 16px; overflow-wrap: anywhere; }
+  #gateway p { margin: 5px 0; }
+  #gateway details { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 8px; }
+  #gateway .table-wrap { overflow-x: auto; }
+  #gateway td { min-width: 96px; }
   .muted { color: var(--muted); font-size: 12px; }
   #err { color: var(--red); margin-bottom: 10px; font-size: 13px; display: none; }
 </style>
@@ -87,6 +92,20 @@
 <div id="accountDetails"></div>
 
 <div class="grid" id="kpis"></div>
+
+<section id="gateway" class="card" aria-labelledby="gatewayTitle">
+  <h2 id="gatewayTitle">agent2api 网关 · 路由与限流</h2>
+  <p id="gatewayNotice" class="muted" role="status">加载中…</p>
+  <div id="gatewayOverview"></div>
+  <details id="gatewayAccounts" hidden>
+    <summary>上游账号与限流</summary>
+    <div id="gatewayAccountRows" class="table-wrap"></div>
+  </details>
+  <details id="gatewayRoutes" hidden>
+    <summary>模型路由与可用 Key</summary>
+    <div id="gatewayRouteRows"></div>
+  </details>
+</section>
 
 <div class="cols">
   <details class="card" id="recentRecords">
@@ -220,6 +239,119 @@ function renderAccount(d) {
   `.trim();
 }
 
+const gatewayReasons = {
+  not_configured: '尚未配置网关凭据或配置无效',
+  unauthorized: '网关拒绝管理请求（401/403）',
+  rate_limited: '网关管理接口触发限流（429）',
+  unreachable: '暂时无法连接网关',
+  upstream_error: '网关管理接口返回错误',
+  invalid_response: '网关响应格式异常'
+};
+const gatewayModelStates = {
+  candidate: ['有候选账号', 'ok'], limited: ['候选账号限流', 'warn'],
+  unavailable: ['无可用账号', 'bad'], unmapped: ['未配置路由', 'muted'],
+  unknown: ['状态不明', 'muted']
+};
+const gatewayTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hour12: false
+});
+const gatewayTime = seconds => seconds ? gatewayTimeFormat.format(seconds * 1000) : '—';
+const gatewayValue = value => esc(value ?? '—');
+const gatewayFlag = value => value === true ? '是' : value === false ? '否' : '—';
+const gatewayLimit = value => value === 0 ? '未设' : gatewayValue(value);
+const gatewayList = values => esc(values.join('、') || '—');
+let gatewayPending = false, gatewayRetryAt = 0, gatewayShownAt = null;
+
+function gatewayNotice(message, warning) {
+  const element = $('gatewayNotice');
+  if (element.textContent !== message) element.textContent = message;
+  element.className = warning ? 'warn' : 'muted';
+}
+
+function gatewayAccountRows(accounts) {
+  return accounts.map(account => {
+    const rules = account.limiters.map(rule => [rule.type, rule.action, rule.threshold, rule.reset,
+      rule.enabled === false ? '停用' : null].filter(value => value != null).join(' · '));
+    rules.push(...account.limiterGroups.map(group => {
+      const conditions = group.conditions.map(rule =>
+        [rule.join, rule.metric, rule.comparison, rule.threshold, rule.window, rule.models.join('/')]
+          .filter(value => value != null && value !== '').join(' '));
+      return [group.target, group.action, group.enabled === false ? '停用' : null, conditions.join('；')]
+        .filter(Boolean).join(' · ');
+    }));
+    const balance = typeof account.lowBalance === 'boolean' ? gatewayFlag(account.lowBalance)
+      : [account.lowBalance?.mode, account.lowBalance?.threshold].filter(value => value != null).join(' / ');
+    const events = account.rateLimits.map(event => {
+      const state = event.state === 'active' ? '限流中' : event.state === 'historical' ? '历史' : '结束时间未知';
+      const detail = [event.model, event.status ?? event.kind, event.code, state].filter(value => value != null).join(' · ');
+      return `<p>${esc(detail)}<br><span class="muted">${gatewayTime(event.at)}${event.resetAt ? ' → ' + gatewayTime(event.resetAt) : ''}${event.guessed ? '（估计）' : ''}</span></p>`;
+    }).join('');
+    return `<tr><td>${gatewayValue(account.name)}<br><span class="muted">${gatewayValue(account.provider)}</span></td>
+      <td>${gatewayValue(account.priority)}<br>启用 ${gatewayFlag(account.enabled)} / 可用 ${gatewayFlag(account.available)}<br>到期 ${gatewayTime(account.expiresAt)}</td>
+      <td>${gatewayLimit(account.maxRpm)} / ${gatewayLimit(account.maxConcurrent)}<br>排队 ${gatewayValue(account.rpmWaitSeconds)} 秒</td>
+      <td>${rules.filter(Boolean).map(rule => `<p>${esc(rule)}</p>`).join('') || '—'}<p>低余额 ${gatewayValue(balance || null)} · 可跳过 ${gatewayFlag(account.allowRouteSkip)}</p></td>
+      <td>${events || '—'}</td></tr>`;
+  }).join('');
+}
+
+function gatewayRouteRows(data) {
+  const accounts = new Map(data.accounts.filter(account => account.id).map(account => [account.id, account.name || account.id]));
+  const routes = Object.entries(data.modelsByProvider).map(([provider, models]) => {
+    const names = data.accounts.filter(account => account.provider === provider).map(account => account.name).filter(Boolean);
+    return `<p><strong>${esc(provider)}</strong> · ${gatewayList(names)}<br>${gatewayList(models)}</p>`;
+  }).join('');
+  const modes = [['模型', 'modelListMode', 'allowedModels'], ['Provider', 'providerListMode', 'allowedProviders'],
+    ['账号', 'accountListMode', 'allowedAccounts'], ['路由组', 'routingGroupListMode', 'allowedRoutingGroups']];
+  const keyRows = data.keys.map(key => {
+    const routing = modes.map(([label, mode, field]) => `<p>${label} (${gatewayValue(key[mode])})：${gatewayList(
+      key[field].map(item => field === 'allowedAccounts' ? accounts.get(item) ?? item : item))}</p>`).join('');
+    const usage = Object.entries(key.usage).map(([period, window]) => `<p>${esc(period)}：${gatewayValue(window.requests)} 请求 / ${gatewayValue(window.tokens)} tokens</p>`).join('');
+    return `<tr><td>${esc(key.label)}</td><td>${routing}</td>
+      <td>${gatewayValue(key.inFlight)} / ${gatewayValue(key.maxConcurrent)}</td>
+      <td>${usage || '—'}<p>上限：${gatewayValue(key.usageLimit == null ? null : JSON.stringify(key.usageLimit))}</p></td></tr>`;
+  }).join('');
+  return `<p class="muted">网关报告 ${gatewayValue(data.usableKeyCount)} 个可用 Key（计数可能包含未返回详情的 Key）。</p>
+    ${routes || '<p class="muted">无模型路由数据</p>'}
+    ${keyRows ? `<div class="table-wrap"><table><thead><tr><th>Key（匿名）</th><th>路由名单</th><th>在途 / 最大并发</th><th>用量与上限</th></tr></thead><tbody>${keyRows}</tbody></table></div>` : '<p class="muted">无可用 Key 明细</p>'}`;
+}
+
+function renderGateway(data) {
+  const paused = data.polling?.state === 'paused';
+  gatewayRetryAt = paused ? data.polling.resume_at * 1000 : 0;
+  const status = paused
+    ? `已暂停 · ${gatewayReasons[data.polling.reason] || '暂时无法刷新'} · 下次探测不早于 ${gatewayTime(data.polling.resume_at)}`
+    : `网关更新于 ${gatewayTime(data.fetched_at)}`;
+  gatewayNotice(`${status}（北京时间）${paused && data.ok ? ' · 正在显示上次成功的数据' : ''}`, paused);
+  if (!data.ok || data.fetched_at === gatewayShownAt) return;
+  gatewayShownAt = data.fetched_at;
+  $('gatewayOverview').innerHTML = `<p class="muted">模型状态依据 Provider 路由、账号标记与限流记录；不代表特定 Key 可路由，也不保证实际请求成功。</p>` +
+    data.gptModels.map(model => {
+      const [label, color] = gatewayModelStates[model.state] || gatewayModelStates.unknown;
+      const candidates = model.accounts.map(account =>
+        `${account.name || account.provider}（${(gatewayModelStates[account.state] || gatewayModelStates.unknown)[0]}）`);
+      return `<p><strong>${esc(model.model)}</strong> · <span class="${color}">${label}</span> · ${gatewayList(candidates.length ? candidates : model.providers)}</p>`;
+    }).join('');
+  const accounts = gatewayAccountRows(data.accounts);
+  $('gatewayAccountRows').innerHTML = accounts ? `<table><thead><tr><th>账号 / Provider</th><th>优先级 / 状态</th><th>RPM / 并发</th><th>限流规则</th><th>近期上游限流记录（北京时间）</th></tr></thead><tbody>${accounts}</tbody></table>` : '<p class="muted">无上游账号数据</p>';
+  $('gatewayRouteRows').innerHTML = gatewayRouteRows(data);
+  $('gatewayAccounts').hidden = $('gatewayRoutes').hidden = false;
+}
+
+async function loadGateway() {
+  if (gatewayPending || Date.now() < gatewayRetryAt) return;
+  gatewayPending = true;
+  try {
+    const response = await fetch('/api/gateway');
+    if (!response.ok) throw new Error('Gateway API unavailable');
+    renderGateway(await response.json());
+  } catch {
+    gatewayRetryAt = Date.now() + 60000;
+    gatewayNotice('网关快照暂时无法读取 · 稍后重试' + (gatewayShownAt === null ? '' : ' · 正在显示上次成功的数据'), true);
+  } finally {
+    gatewayPending = false;
+  }
+}
+
 function render(d) {
   const q = d.quality || {};
   const s = q.summary || {};
@@ -288,7 +420,12 @@ function render(d) {
   $('updated').textContent = '更新于 ' + new Date(d.fetched_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) + (d.cached ? '（缓存）' : '');
 }
 
-$('refresh').onclick = () => load(true);
+function refreshDashboard(force) {
+  load(force);
+  loadGateway();
+}
+
+$('refresh').onclick = () => refreshDashboard(true);
 $('tokSave').onclick = async () => {
   const raw = $('tokInput').value.trim();
   let body = { token: raw };
@@ -301,8 +438,8 @@ $('tokSave').onclick = async () => {
     showResponse(d);
   } else { alert(d.error || '保存失败'); }
 };
-setInterval(() => { if ($('auto').checked) load(false); }, 30000);
-load(false);
+setInterval(() => { if ($('auto').checked) refreshDashboard(false); }, 30000);
+refreshDashboard(false);
 </script>
 </body>
 </html>

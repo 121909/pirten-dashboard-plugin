@@ -40,6 +40,22 @@
 独立服务默认将凭据和暂停时间保存在 `~/.local/share/pirten-dashboard`，可用 `DASH_STATE_DIR` 覆盖。暂停时间可跨服务重启，内存快照则会在重启时清空。
 `GET /api/health` 可查看服务和暂停状态，不会请求上游。现有 Orca 插件仍可读取 `/api/data`。
 
+## 独立 Web 看板的 agent2api 网关状态
+
+在独立服务的状态目录放置一个仅服务进程可读的 `agent2api.key`（权限 `0600`），或设置
+`AGENT2API_KEY_FILE` 指向另一个同权限文件。`AGENT2API_KEY` 环境变量优先于文件。
+`AGENT2API_URL` 配置管理 API 的基础地址，默认为 `http://10.1.1.1:3065`；非可信网络请启用 HTTPS。
+凭据不要写入仓库、网页或日志。官网凭据仍使用独立的 `credentials.json`，更新官网 Token 不影响网关。
+
+`GET /api/gateway` 只读调用网关的 `GET /api/accounts` 和 `GET /api/keys`，同时请求共享 60 秒缓存。
+无配置、401/403、网络异常或 429 时，返回暂停原因、最早下次探测时间与可用的旧快照。429 使用网关给出的
+等待提示并至少等待 60 秒；其他失败也退避，持续故障的本地退避上限为 15 分钟。刷新按钮不会绕过退避；
+没有客户端访问时不主动请求网关。它不影响官网数据或官网的 429 暂停逻辑。
+
+网关区块展示账号限制与近期事件、Provider / 模型映射及匿名 Key 的名单、并发和用量。网关返回的原始 Key、
+Key 尾缀、上游凭据与原始错误消息不会公开。和独立看板其他数据一样，能访问看板的客户端都能读取此脱敏快照。
+GPT 卡片仅展示与 Provider 映射匹配的候选账号及其最近限流状态，不推断具体 Key 的最终路由或测试实际生成请求。
+
 ## 验证
 
 ```sh
@@ -49,6 +65,8 @@
 "${ORCA_CLI_COMMAND:-orca}" plugin check . --json
 npm ci
 npx tsc -p .
+python3 -m unittest discover -s server
+node --test server/test_gateway_page.cjs
 ```
 
 测试包含一次真实的本机 Python 进程启动与清理，需要 Python 3.10 或更新版本。

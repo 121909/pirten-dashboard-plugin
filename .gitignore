@@ -29,3 +29,4 @@ Thumbs.db
 node_modules/
 .orca/
 /.test-private/
+agent2api.key

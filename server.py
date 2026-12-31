@@ -22,6 +22,7 @@ BASE = Path(__file__).resolve().parent
 # The production supervisor starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE / "server"))
 from account import account_fields, fetch_today_cost, recent_all
+from gateway import GatewayMonitor
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
 
 HOST = os.environ.get("DASH_HOST", "0.0.0.0")
@@ -29,6 +30,7 @@ PORT = int(os.environ.get("DASH_PORT", "8765"))
 STATE_DIR = Path(os.environ.get("DASH_STATE_DIR") or Path.home() / ".local/share/pirten-dashboard")
 CRED_FILE = STATE_DIR / "credentials.json"
 PAUSE_FILE = STATE_DIR / "polling-pause.json"
+GATEWAY = GatewayMonitor(STATE_DIR)
 ORIGIN = "https://free.pirten.com"
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -340,6 +342,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/data":
             force = urllib.parse.parse_qs(url.query).get("refresh") == ["1"]
             self._json(200, get_data(force=force))
+        elif url.path == "/api/gateway":
+            self._json(200, GATEWAY.get())
         elif url.path == "/api/health":
             self._json(200, polling_payload({"ok": True}))
         elif url.path in ("/", "/index.html"):
