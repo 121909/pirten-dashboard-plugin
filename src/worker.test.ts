@@ -14,6 +14,9 @@ test('worker refuses remote, stale and repeated operations; posts only an opaque
   const id = 'a'.repeat(32)
   const record = { action_id: id, verdict: 'pass', deadline: Date.now() + 60_000, retract_token: fixtureOnly }
   const quality = { ...apiFixture.quality, retractable: [record] }
+  const extraId = 'b'.repeat(32)
+  const primary = { ...apiFixture, retraction_local: true, quality }
+  const extra = { ...primary, quality: { ...quality, retractable: [{ ...record, action_id: extraId }] } }
   try {
     for (const address of [DEFAULT_ADDRESS, 'http://127.0.0.1:8765', 'http://[::1]:8765']) {
       const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: address } }) })
@@ -25,7 +28,7 @@ test('worker refuses remote, stale and repeated operations; posts only an opaque
           assert.equal(init.redirect, 'error')
           return Response.json({ ok: true, retracted: true, private: fixtureOnly })
         }
-        return Response.json({ ...apiFixture, retraction_local: true, quality })
+        return Response.json({ ...primary, accounts: [primary, extra] })
       }
       try {
         const input = { address, id, confirmed: true } as const
@@ -33,6 +36,8 @@ test('worker refuses remote, stale and repeated operations; posts only an opaque
         assert.equal(JSON.stringify(read).includes(fixtureOnly), false)
         const local = address !== DEFAULT_ADDRESS && process.platform !== 'win32'
         assert.equal(JSON.stringify(read).includes(id), local)
+        assert.equal(JSON.stringify(read).includes(extraId), false)
+        assert.equal((await worker.request('dashboard.retract', { ...input, id: extraId })).ok, false)
         const reply = await worker.request('dashboard.retract', input)
         assert.deepEqual(reply, local ? { ok: true } : { ok: false, error: 'denied' })
         assert.equal((await worker.request('dashboard.retract', input)).ok, false)
@@ -129,6 +134,62 @@ test('renders masked accounts, a cold pause and independent recovery using only 
     await view?.unmount()
     await worker.deactivate()
     globalThis.fetch = originalFetch
+  }
+})
+
+test('stacks all eight details, keeps extra sessions read-only and preserves collapse by account', async () => {
+  const active = { state: 'active' }
+  const session = { ...apiFixture.quality.recent[0], deadline: Date.now() + 60_000, action_id: 'a'.repeat(32) }
+  const primary = {
+    ...apiFixture, username_prefix: 'abc', polling: active, retraction_local: true,
+    quality: { ...apiFixture.quality, retractable: [session] }
+  }
+  const extra = Array.from({ length: 8 }, (_, i) => ({
+    ...primary, account_id: String(i + 1).repeat(24), username_prefix: `名${i + 1}`,
+    today_cost_usd: 10 + i, cached: true, polling: { state: 'paused', reason: 'rate_limited' },
+    account_tier: { name: 'B 档', benefits: ['优先排队'], internal: fixtureOnly },
+    quota_notice: { title: '额度提示', recovery: '等待恢复', internal: fixtureOnly },
+    quality: {
+      summary: { ...apiFixture.quality.summary, pass_rate_pct: 75, passed: 6 },
+      reason_counts: apiFixture.quality.reason_counts,
+      retractable: Array(23).fill({ ...session, adoption: '已采用' })
+    },
+    status: { standing: { parallel: 4, pending: 1 } }, accounts: [primary]
+  }))
+  let rows = [primary, ...extra]
+  const snapshot = () => toSnapshot({ ...rows[0], accounts: rows }, true)!
+  assert.equal(snapshot().accounts?.length, 8)
+  assert.equal(JSON.stringify(snapshot()).includes(fixtureOnly), false)
+  const view = await mountFrame(mockHost({ requests: {
+    'dashboard.read': () => ({ ok: true, snapshot: snapshot() })
+  } }))
+  try {
+    const blocks = view.document.querySelectorAll('.account')
+    assert.equal(blocks.length, 8)
+    assert.equal(blocks[0].querySelector('h1')?.textContent, '87.5%')
+    assert.equal(blocks[0].querySelectorAll('article').length, 1)
+    assert.equal(blocks[0].querySelector('.retract button')?.textContent, '撤回')
+    for (let i = 1; i < blocks.length; i++) {
+      const block = blocks[i]
+      assert.equal(block.querySelector('h1')?.textContent, '75%')
+      assert.equal(block.querySelectorAll('article').length, 20)
+      assert.equal(block.querySelector('button'), null)
+      assert.ok(block.textContent?.includes(`名${i}…`))
+      assert.ok(block.textContent?.includes(`$${9 + i}.0000`))
+      for (const label of ['暂停轮询', '上次缓存', '并发档位 4', '附加账号 · 只读', '已采用',
+        '账号档位 · B 档', '优先排队', '额度提示', '等待恢复']) assert.ok(block.textContent?.includes(label))
+    }
+    assert.ok(!/原因统计|达到质量要求/.test(view.tree()))
+    blocks[1].querySelector('details')!.removeAttribute('open')
+    rows = [{ ...primary, ok: false }, extra[1], extra[0]]
+    await view.press({ text: '刷新' })
+    const refreshed = view.document.querySelectorAll('.account')
+    assert.equal(refreshed[0].querySelector('details'), null)
+    assert.ok(refreshed[1].querySelector('details[open]'))
+    assert.ok(refreshed[2].querySelector('details:not([open])'))
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
   }
 })
 

@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_polling_pause import BASE, PRIVATE, QUALITY, STATUS, load_dashboard, start_server
 
@@ -96,6 +96,61 @@ class RetractionTests(unittest.TestCase):
     def action(self):
         row = self.call()["quality"]["retractable"][0]
         return {"action": "retract", "confirmed": True, "id": row["action_id"]}
+
+    def test_multi_account_details_are_read_only_even_on_loopback(self):
+        module = self.module
+        self.addCleanup(module.pool.shutdown)
+        directory = module.STATE_DIR / "accounts.d" / "private-slot"
+        extra = module.AccountMonitor(directory)
+        module.accounts.append(extra)
+        self.site.quality.update({
+            "summary": {"passed": 7, "pass_rate_pct": 70, "quality_tier": {"tier": "B"}},
+            "quota": {"status": "额度暂时暂停"}, "recent": [{"verdict": "pass"}],
+            "internal": True, "retraction_local": True,
+        })
+
+        first, second_slot = Mock(), Mock()
+
+        def read_slot(path):
+            return {"auth" + "_token": first if path == module.primary.path else second_slot}
+
+        def upstream(path, slot, *_args, **_kwargs):
+            is_main = slot is first.strip.return_value
+            if path == QUALITY:
+                if is_main:
+                    return 200, self.site.quality
+                summary = {**self.site.quality["summary"], "passed": 3}
+                return 200, {**self.site.quality, "summary": summary}
+            if path == STATUS:
+                return 200, {"standing": {"parallel": 4}, "username": "账户名称"}
+            return 200, {"data": {"today_cost": 1 if is_main else 2}}
+
+        with patch.object(module, "read_creds", side_effect=read_slot), patch.object(
+            module, "fetch_json", side_effect=upstream
+        ):
+            data = self.call()
+            main, second = data["accounts"]
+            self.assertEqual(data["account_id"], "primary")
+            self.assertEqual(main["account_id"], data["account_id"])
+            self.assertNotEqual(second["account_id"], main["account_id"])
+            self.assertEqual(second["account_id"], module.AccountMonitor(directory).slot_id)
+            self.assertNotIn("private-slot", str(data))
+            for account in (main, second):
+                self.assertEqual(account["state"], "ready")
+                self.assertEqual(account["quality"]["summary"]["passed"], 7 if account is main else 3)
+                self.assertEqual(account["quality"]["recent"][0]["verdict"], "pass")
+                self.assertIn("recent_all", account["quality"])
+                self.assertIn("standing", account["status"])
+                self.assertEqual(account["account_tier"]["name"], "B 档")
+                self.assertEqual(account["quota_notice"]["state"], "restricted")
+                self.assertEqual(account["today_cost_usd"], 1 if account is main else 2)
+                self.assertIn("polling", account)
+                self.assertNotRegex(str(account), "action_id|retraction_local|internal")
+            self.assertTrue(data["retraction_local"])
+            self.assertIn("action_id", data["quality"]["retractable"][0])
+            self.assertFalse(extra.actions.records)
+            self.service.peer = "172.19.0.2"
+            self.assertNotRegex(str(self.call()), "action_id|retraction_local")
 
     def test_only_exact_loopback_and_same_origin_for_both_servers(self):
         for bundled in (False, True):

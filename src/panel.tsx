@@ -1,6 +1,6 @@
 import type { OrcaFrameApi } from 'orca/frame'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost } from './address'
-import { MAX_ACCOUNT_BYTES, type AccountStatus } from './protocol'
+import { MAX_ACCOUNT_BYTES, type AccountDetails, type AccountStatus } from './protocol'
 import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
 
@@ -34,7 +34,8 @@ const template = `<style>
   :root.light {--card:#fff;--muted:#586173;--border:#d6dce6;--accent:#1468cd;color-scheme:light}
   * {box-sizing:border-box}
   body {margin:0;padding:10px;font:13px/1.55 system-ui,sans-serif;color:var(--orca-foreground,CanvasText);overflow-wrap:anywhere}
-  h2 {font-size:14px;margin:12px 0 5px}
+  .account + .account {margin-top:18px;border-top:2px solid var(--border);padding-top:10px}
+  .account-name {font-size:14px}
   h1 {margin:0;font-size:26px;line-height:1.25}
   p {margin:4px 0}
   .row {display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
@@ -68,7 +69,6 @@ const template = `<style>
   <button id="submitAccount">确认导入</button>
   <div id="importStatus" role="status"></div>
 </details>
-<div id="overview"></div>
 <div id="actionStatus" role="status"></div>
 <section id="records"></section>
 <details><summary>看板地址</summary>
@@ -93,29 +93,38 @@ function accountRow(account: AccountStatus, index: number) {
     : account.state === 'login' ? '需重新登录' : account.state === 'loading' ? '读取中'
       : account.state !== 'ready' ? '读取失败' : account.polling === 'active' ? '轮询正常 · 未限流' : '轮询状态未知'
   const recovery = paused ? `<p>下次探测：${time(account.resumeAt)}${account.resumeSource ? ` · ${resumeLabels[account.resumeSource]}` : ''}</p>` : ''
-  const metrics = index && account.state === 'ready'
+  const metrics = index && !account.details && account.state === 'ready'
     ? `<small>通过率 ${percent(account.passRate)} · 并发 ${account.concurrency ?? '—'} · 今日 ${account.todayCostUsd === null ? '—' : spendFormat.format(account.todayCostUsd)}</small>` : ''
-  return `<div class="card"><div class="row"><b>${esc(label)}</b>${badge(status, paused || account.state !== 'ready' ? 'warning' : 'neutral')}</div>
+  return `<div class="card"><div class="row"><b class="account-name">${esc(label)}</b>${badge(status, paused || account.state !== 'ready' ? 'warning' : 'neutral')}</div>
     ${recovery}${account.suspended ? badge('账号已暂停', 'danger') : ''}${paused ? badge(account.cached ? '上次缓存' : '暂无快照') : ''}${metrics}</div>`
 }
 
-function overview(value: DashboardSnapshot) {
-  const accounts = value.accounts?.map(accountRow).join('') ?? ''
-  if (value.accounts?.length && value.accounts[0].state !== 'ready') return accounts
+function accountNotices({ tier, quota }: AccountDetails) {
+  const lines = (items: (string | null)[]) => items.filter(Boolean).map(item => `<p>${esc(item)}</p>`).join('')
+  const allowance = [tier?.allowance, tier?.allowanceUsd == null ? null : spendFormat.format(tier.allowanceUsd)].filter(Boolean).join(' ')
+  const benefits = tier?.benefits.length ? [tier.benefitsLabel, tier.benefits.join('、')].filter(Boolean).join(' · ') : null
+  const tierCard = tier ? `<section class="card"><div class="row"><b>账号档位 · ${esc(tier.name)}</b>
+    ${tier.status ? badge(tier.status) : ''}</div>${lines([allowance, tier.compute, tier.review, benefits])}</section>` : ''
+  const quotaCard = quota ? `<section class="card"><b>${esc(quota.title ?? '额度提示')}</b>
+    ${quota.historical ? badge('历史记录') : ''}${lines([quota.status, quota.at ? time(quota.at) : null, quota.recovery])}</section>` : ''
+  return tierCard + quotaCard
+}
+
+function overview(value: AccountDetails) {
   const suspended = value.suspended || value.standing === 'suspended'
   const standing = suspended ? '已暂停' : standingLabels.get(value.standing ?? '') ?? (value.suspended === false ? '未暂停' : '状态未知')
   const metrics = [['通过', value.passed], ['未通过', value.failed], ['已判定', value.judged], ['待判定', value.pending]]
-  return `${accounts}<div class="row"><small>获取于 ${time(value.fetchedAt)}</small>${badge(value.cached === null ? '缓存未知' : value.cached ? '缓存' : '非缓存')}</div>
+  return `<div class="row"><small>获取于 ${time(value.fetchedAt)}</small>${badge(value.cached === null ? '缓存未知' : value.cached ? '缓存' : '非缓存')}</div>
     <section class="card"><div class="row"><b>质量通过率</b>${badge(standing, suspended ? 'danger' : ['warning', 'hold'].includes(value.standing ?? '') ? 'warning' : 'neutral')}</div>
     <div class="row"><h1>${percent(value.passRate)}</h1><span>目标 ${percent(value.passTarget)}</span>
     ${value.holdTarget === null ? '' : `<small>维持线 ${percent(value.holdTarget)}</small>`}</div>
     ${value.passRate === null ? '' : `<progress aria-label="质量通过率" max="100" value="${value.passRate}"></progress>`}
     <div class="metrics">${metrics.map(([label, count]) => `<div><small>${label}</small><strong>${count ?? '—'}</strong></div>`).join('')}</div>
     <div class="row"><b>今日消费</b><span>${value.todayCostUsd == null ? '—' : spendFormat.format(value.todayCostUsd)}</span></div>
-    <div class="row"><b>并发档位 ${value.concurrency ?? '—'}</b>${value.concurrencyMin !== null && value.concurrencyMax !== null ? `<small>范围 ${value.concurrencyMin}–${value.concurrencyMax}</small>` : ''}</div></section>`
+    <div class="row"><b>并发档位 ${value.concurrency ?? '—'}</b>${value.concurrencyMin !== null && value.concurrencyMax !== null ? `<small>范围 ${value.concurrencyMin}–${value.concurrencyMax}</small>` : ''}</div></section>${accountNotices(value)}`
 }
 
-function record(entry: RecentRecord) {
+function record(entry: RecentRecord, actionable: boolean) {
   const [label, tone] = verdictLabels[entry.verdict]
   const reason = entry.reason || (entry.verdict === 'fail' || entry.verdict === 'covered' ? '原因未提供' : null)
   return `<article class="card"><div class="row">${badge(label, tone)}<small>采用状态：${esc(entry.adoption ?? '未知')}</small></div>
@@ -123,7 +132,7 @@ function record(entry: RecentRecord) {
     ${reason ? `<p>${entry.verdict === 'covered' ? '不计入原因：' : ''}<span>${esc(reason)}</span></p>` : ''}
     ${entry.reasonHint ? `<small>${esc(entry.reasonHint)}</small>` : ''}
     <div class="muted session-times">本步录制：${time(entry.recordedAt)}<br>结算：${time(entry.judgedAt)}<br>冷静期截止：${time(entry.deadline)}</div>
-    ${entry.actionId ? `<div class="retract"><button>撤回</button><div hidden>
+    ${actionable && entry.actionId ? `<div class="retract"><button>撤回</button><div hidden>
       <p class="warning">确认撤回这条会话？此操作不可恢复，已通过或判定中的会话会计为未通过。</p>
       <button>取消</button> <button>确认撤回</button></div></div>` : ''}
     </article>`
@@ -177,21 +186,29 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       if (!automatic || !snapshot || reply.error === 'need_token') message(errors[reply.error])
       return
     }
-    snapshot = reply.snapshot
+    const current = snapshot = reply.snapshot
     needsToken = false
     input('secret').value = ''
     message('')
-    get('overview').innerHTML = overview(snapshot)
-    if (snapshot.accounts?.length && snapshot.accounts[0].state !== 'ready') {
-      get('records').replaceChildren()
-      return
+    const renderAccount = (account: AccountStatus | undefined, index: number) => {
+      const heading = account ? accountRow(account, index) : ''
+      const details = index === 0 ? current : account?.details
+      if (!details || (account && account.state !== 'ready')) return `<section class="account">${heading}</section>`
+      const id = index === 0 ? 'sessions' : `sessions-${account!.id}`
+      const open = doc.getElementById(id)?.hasAttribute('open') ?? true
+      const actionable = index === 0 && current.localActions === true
+      const hint = index > 0 ? '附加账号 · 只读' : actionable
+        ? '仅冷静期内的可撤回会话允许操作。' : '当前只读 · 仅服务本机回环可撤回，Windows 不开放。'
+      return `<section class="account">${heading}${overview(details)}
+        <details id="${esc(id)}" ${open ? 'open' : ''}><summary>会话操作 · ${details.recent.length} 条</summary>
+        <small>${hint}</small>${details.recent.map(entry => record(entry, actionable)).join('') || '<p>暂无记录</p>'}
+        </details></section>`
     }
-    const expanded = (id: string, initial = false) => (doc.getElementById(id)?.hasAttribute('open') ?? initial) ? 'open' : ''
-    get('records').innerHTML = `<details id="sessions" ${expanded('sessions', true)}><summary>会话操作 · ${snapshot.recent.length} 条</summary>
-      <small>${snapshot.localActions ? '仅冷静期内的可撤回会话允许操作。' : '当前只读 · 仅服务本机回环可撤回，Windows 不开放。'}</small>
-      ${snapshot.recent.map(record).join('') || '<p>暂无记录</p>'}</details>`
+    get('records').innerHTML = current.accounts?.length
+      ? current.accounts.map(renderAccount).join('') : renderAccount(undefined, 0)
+    if (!current.localActions || !doc.getElementById('sessions')) return
     const cards = get('sessions').querySelectorAll('article')
-    snapshot.recent.forEach((entry, index) => {
+    current.recent.forEach((entry, index) => {
       const area = cards[index].querySelector<HTMLElement>('.retract')
       if (!area || !entry.actionId) return
       const id = entry.actionId
@@ -291,7 +308,6 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       snapshot = null
       needsToken = false
       input('secret').value = ''
-      get('overview').replaceChildren()
       get('actionStatus').replaceChildren()
       get('records').replaceChildren()
     }

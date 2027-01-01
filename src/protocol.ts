@@ -12,6 +12,8 @@ export type RecentRecord = {
 }
 
 export type AccountStatus = {
+  id: string
+  details?: AccountDetails
   prefix: string | null
   state: 'ready' | 'loading' | 'login' | 'unavailable'
   polling: 'paused' | 'active' | 'unknown'
@@ -25,9 +27,29 @@ export type AccountStatus = {
   todayCostUsd: number | null
 }
 
-export type DashboardSnapshot = {
+export type DashboardSnapshot = AccountDetails & {
   localActions?: boolean
   accounts?: AccountStatus[]
+}
+
+export type AccountDetails = {
+  tier?: {
+    name: string
+    status: string | null
+    allowance: string | null
+    allowanceUsd: number | null
+    compute: string | null
+    review: string | null
+    benefits: string[]
+    benefitsLabel: string | null
+  }
+  quota?: {
+    title: string | null
+    status: string | null
+    recovery: string | null
+    at: number | null
+    historical: boolean
+  }
   fetchedAt: number | null
   cached: boolean | null
   todayCostUsd: number | null

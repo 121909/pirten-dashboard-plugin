@@ -5,6 +5,7 @@ Uses the site's JWT (bound to the User-Agent it was issued to) to call
 /contribute/quality and /contribute/status directly.
 """
 
+import hashlib
 import json
 import os
 import socket
@@ -24,7 +25,7 @@ BASE = Path(__file__).resolve().parent
 # The production supervisor starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE / "server"))
 from account_import import allowed_source, new_slot, read_account
-from account import account_fields, as_dict, fetch_today_cost, public_data, recent_all
+from account import as_dict, fetch_today_cost, public_snapshot
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
 from retraction import Retractions, local_request, read_action, retract_response
 
@@ -147,6 +148,8 @@ def username_prefix(value):
 class AccountMonitor:
     def __init__(self, directory):
         self.path = directory / CRED_FILE.name
+        # Stable across reloads and insertions, without exposing slot names or login data.
+        self.slot_id = hashlib.sha256(os.fsencode(directory.name)).hexdigest()[:24]
         self.pause_path = directory / PAUSE_FILE.name
         self.pause = load_pause(self.pause_path)
         self.changed = threading.Condition()
@@ -200,6 +203,7 @@ class AccountMonitor:
         pause = self.pause
         return {
             **payload,
+            "account_id": "primary" if self is primary else self.slot_id,
             "username_prefix": self.prefix,
             "polling": {
                 "state": "paused" if pause else "active",
@@ -296,12 +300,10 @@ class AccountMonitor:
 
         if not creds.get("username"):
             self.identify(s, token, ua)
-        quality = {**q, "recent_all": recent_all(q)} if isinstance(q, dict) else q
-        payload = {"ok": True, "quality": quality, "status": s, "cached": False, **account_fields(q)}
+        payload = {"ok": True, "cached": False, **public_snapshot(q, s, primary=self is primary)}
         payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
         now = time.time()
         payload["fetched_at"] = now
-        payload = public_data(payload)
         if self is primary:
             self.actions.update(q, payload["quality"], creds)
         self.cache.update(ts=now, data=payload)
@@ -347,11 +349,12 @@ def load_accounts(directory):
     return monitors
 
 
-def account_summary(data):
+def account_detail(data):
     summary = as_dict(as_dict(data.get("quality")).get("summary"))
     standing = as_dict(as_dict(data.get("status")).get("standing"))
     result = {key: data.get(key) for key in (
-        "username_prefix", "ok", "cached", "fetched_at", "polling", "today_cost_usd",
+        "account_id", "username_prefix", "ok", "cached", "fetched_at", "polling", "today_cost_usd",
+        "quality", "status", "account_tier", "quota_notice",
     )}
     if data.get("loading"):
         result["state"] = "loading"
@@ -366,7 +369,7 @@ def account_summary(data):
 
 
 def with_accounts(main, others=()):
-    return {**main, "accounts": [account_summary(data) for data in (main, *others)]}
+    return {**main, "accounts": [account_detail(data) for data in (main, *others)]}
 
 
 import_lock = threading.Lock()

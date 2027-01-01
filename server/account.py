@@ -40,7 +40,7 @@ def as_dict(value):
 
 def as_text(value):
     if isinstance(value, str):
-        return value.strip() or None
+        return value.strip()[:500] or None
     return None
 
 
@@ -133,7 +133,7 @@ def account_tier(value):
     entitlements = tier.get("entitlements")
     benefits = []
     if isinstance(entitlements, list):
-        benefits = [BENEFIT_LABELS[item] for item in entitlements if isinstance(item, str) and item in BENEFIT_LABELS]
+        benefits = [BENEFIT_LABELS[item] for item in entitlements[:16] if isinstance(item, str) and item in BENEFIT_LABELS]
 
     return {
         "code": code,
@@ -152,22 +152,84 @@ def account_tier(value):
     }
 
 
-def public_data(value):
-    if isinstance(value, list):
-        return [public_data(item) for item in value]
-    if not isinstance(value, dict):
-        return value
+def _project(value, *, counts=(), rates=(), labels=(), flags=(), times=()):
+    """Only return named scalar fields. Never forward an arbitrary upstream subtree."""
+    data = as_dict(value)
     result = {}
-    for key, item in value.items():
-        field = key.lower().replace("_", "").replace("-", "")
-        if field in ("actionid", "retractionlocal"):
-            continue
-        if field in ("user", "username", "email", "profile", "credentials", "authorization"):
-            continue
-        if any(part in field for part in ("token", "cookie", "password", "secret", "apikey")):
-            continue
-        result[key] = public_data(item)
+    for key in counts:
+        if key in data:
+            result[key] = as_count(data[key])
+    for key in rates:
+        if key in data:
+            result[key] = as_number(data[key], 100)
+    for key in labels:
+        if key in data:
+            result[key] = as_text(data[key])
+    for key in flags:
+        if type(data.get(key)) is bool:
+            result[key] = data[key]
+    for key in times:
+        if key in data:
+            result[key] = as_text(data[key]) if isinstance(data[key], str) else as_number(data[key])
     return result
+
+
+def _standing(value):
+    return _project(
+        value, counts=("passed", "real_passed", "failed", "judged", "pending", "short_exempt",
+                       "parallel", "parallel_min", "parallel_max"),
+        rates=("pass_rate", "pass_percent", "hold_percent"), labels=("status",), flags=("suspended",),
+    )
+
+
+def _session(value):
+    row = _project(
+        value, counts=("user_turns", "assistant_turns"),
+        labels=("verdict", "pre_retract_status", "adoption", "adoption_label",
+                "reason_code", "reason_label", "reason_hint"),
+        flags=("retracted",), times=("recorded_at", "judged_at", "deadline"),
+    )
+    reasons = as_dict(value).get("all_reasons")
+    if isinstance(reasons, list):
+        row["all_reasons"] = [
+            as_text(reason) if isinstance(reason, str) else _project(reason, labels=("label", "hint"))
+            for reason in reasons[:8] if isinstance(reason, (str, dict))
+        ]
+    return row
+
+
+PUBLIC_HISTORY_LIMIT = 20
+
+
+def public_snapshot(quality, status, *, primary=True):
+    """Build the public cache before any local action IDs are attached."""
+    raw = as_dict(quality)
+    summary = _project(
+        raw.get("summary"),
+        counts=("passed", "real_passed", "failed", "judged", "in_progress", "short_exempt",
+                "concurrency", "concurrency_min", "concurrency_max"),
+        rates=("pass_rate_pct", "pass_percent", "hold_percent"), labels=("status",),
+    )
+    public = {"summary": summary}
+    if isinstance(raw.get("standing"), dict):
+        public["standing"] = _standing(raw["standing"])
+    if isinstance(raw.get("recent"), list):
+        public["recent"] = [_session(item) for item in raw["recent"][:PUBLIC_HISTORY_LIMIT] if isinstance(item, dict)]
+    if isinstance(raw.get("retractable"), list):
+        # Retractions.view uses raw indexes. Keep even malformed slots on the primary.
+        rows = raw["retractable"]
+        public["retractable"] = [_session(item) for item in (rows if primary else rows[:PUBLIC_HISTORY_LIMIT])]
+    public["recent_all"] = recent_all(public)
+    if primary and isinstance(raw.get("reason_counts"), list):
+        public["reason_counts"] = [
+            _project(item, counts=("count",), labels=("label", "code"))
+            for item in raw["reason_counts"][:20] if isinstance(item, dict)
+        ]
+    return {
+        "quality": public,
+        "status": {"standing": _standing(as_dict(status).get("standing"))},
+        **account_fields(raw),
+    }
 
 
 def _recorded_timestamp(item):
@@ -180,7 +242,7 @@ def _recorded_timestamp(item):
         return 0.0
 
 
-def recent_all(quality, limit=20):
+def recent_all(quality, limit=PUBLIC_HISTORY_LIMIT):
     """Merge upstream judged `recent` with pending `retractable` items, newest first.
 
     Upstream `/contribute/quality` only lists judged rows in `recent`, so `quality.recent`

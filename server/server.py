@@ -21,7 +21,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 # The plugin starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE))
-from account import account_fields, fetch_today_cost, public_data, recent_all
+from account import fetch_today_cost, public_snapshot
 from polling_pause import UpstreamRateLimited, rate_limit
 from retraction import Retractions, local_request, read_action, retract_response
 
@@ -182,10 +182,8 @@ def fetch_snapshot(force: bool) -> dict:
     if qs != 200 or ss != 200:
         return {"ok": False, "error": f"拉取失败: HTTP {qs}/{ss}"}
 
-    quality = {**q, "recent_all": recent_all(q)} if isinstance(q, dict) else q
-    payload = {"ok": True, "quality": quality, "status": s, "fetched_at": now, "cached": False, **account_fields(q)}
+    payload = {"ok": True, "cached": False, "fetched_at": now, **public_snapshot(q, s)}
     payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
-    payload = public_data(payload)
     _actions.update(q, payload["quality"], creds)
     _cache.update(ts=now, data=payload)
     return payload

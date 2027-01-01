@@ -52,7 +52,7 @@ function verdict(value: unknown): RecentRecord['verdict'] {
 function recentRecord(value: unknown, local: boolean): RecentRecord[] {
   const record = object(value)
   if (!record) return []
-  const reasons = Array.isArray(record.all_reasons) ? record.all_reasons : []
+  const reasons = Array.isArray(record.all_reasons) ? record.all_reasons.slice(0, 8) : []
   const labels = [text(record.reason_label), ...reasons.map(item => text(object(item)?.label) ?? text(item))]
   const hints = [text(record.reason_hint, 500), ...reasons.map(item => text(object(item)?.hint, 500))]
   const deadline = timestamp(record.deadline)
@@ -73,14 +73,17 @@ function recentRecord(value: unknown, local: boolean): RecentRecord[] {
   }]
 }
 
-function accountStatus(value: unknown): AccountStatus[] {
-  const data = object(value)
-  if (!data || typeof data.ok !== 'boolean') return []
+function accountStatus(data: Record<string, unknown>, index: number): AccountStatus {
+  const id = typeof data.account_id === 'string' && /^[a-f0-9]{24}$/.test(data.account_id)
+    ? data.account_id : `slot-${index}`
+  const details = index > 0 && data.ok === true ? accountDetails(data) : null
   const polling = object(data.polling)
   const state = polling?.state
   const source = polling?.resume_source
   const prefix = typeof data.username_prefix === 'string' ? Array.from(data.username_prefix.trim()).slice(0, 3).join('') : ''
-  return [{
+  return {
+    id: index === 0 ? 'primary' : id,
+    ...(details ? { details } : {}),
     prefix: prefix || null,
     state: data.ok ? 'ready' : data.state === 'login' || data.state === 'loading' ? data.state : 'unavailable',
     polling: state === 'paused' || state === 'active' ? state : 'unknown',
@@ -93,34 +96,58 @@ function accountStatus(value: unknown): AccountStatus[] {
     passRate: percent(data.pass_rate_pct),
     concurrency: count(data.concurrency),
     todayCostUsd: usdAmount(data.today_cost_usd)
-  }]
+  }
 }
 
-/** Project the API response onto the fields the sidebar displays. */
+/** Only the top-level primary can supply local actions. Never descend into nested accounts. */
 export function toSnapshot(value: unknown, allowActions = false): DashboardSnapshot | null {
   const data = object(value)
   if (!data || typeof data.ok !== 'boolean') return null
-  const accounts = Array.isArray(data.accounts) ? data.accounts.slice(0, 8).flatMap(accountStatus) : []
-  if (!accounts.length && (object(data.polling)?.state === 'paused' || (data.ok && (data.polling || data.username_prefix)))) {
-    accounts.push(...accountStatus(data))
+  const accounts: AccountStatus[] = []
+  const rows = Array.isArray(data.accounts) ? data.accounts.slice(0, 8) : []
+  if (rows.length || object(data.polling)?.state === 'paused' || (data.ok && (data.polling || data.username_prefix))) {
+    const first = object(rows[0])
+    accounts.push(accountStatus(first && typeof first.ok === 'boolean' ? first : data, 0))
+    rows.slice(1).forEach((row, i) => {
+      const extra = object(row)
+      if (extra && typeof extra.ok === 'boolean') accounts.push(accountStatus(extra, i + 1))
+    })
   }
+  const primary = accountDetails(data, { allowActions, allowEmpty: accounts.length > 0 })
+  if (!primary) return null
+  return accounts.length ? { ...primary, accounts } : primary
+}
 
+function accountDetails(
+  data: Record<string, unknown>, primary?: { allowActions: boolean; allowEmpty: boolean }
+): DashboardSnapshot | null {
   const quality = data.ok ? object(data.quality) : undefined
   const summary = object(quality?.summary)
   const qualityStanding = object(quality?.standing)
   const statusStanding = data.ok ? object(object(data.status)?.standing) : undefined
-  if (!accounts.length && !summary && !statusStanding && !qualityStanding) return null
+  if (!primary?.allowEmpty && !summary && !statusStanding && !qualityStanding) return null
 
   const standing = { ...qualityStanding, ...statusStanding }
   const legacy = Array.isArray(quality?.recent_all)
     ? quality.recent_all
     : (Array.isArray(quality?.recent) ? quality.recent : [])
   const sessions = Array.isArray(quality?.retractable) ? quality.retractable : legacy.slice(0, 30)
-  const local = allowActions && data.retraction_local === true && Array.isArray(quality?.retractable)
+  const local = primary?.allowActions === true && data.retraction_local === true && Array.isArray(quality?.retractable)
     && object(data.polling)?.state !== 'paused'
 
+  const tier = object(data.account_tier)
+  const name = text(tier?.name)
+  const quota = object(data.quota_notice)
   return {
-    ...(accounts.length ? { accounts } : {}),
+    ...(tier && name ? { tier: {
+      name, status: text(tier.status), allowance: text(tier.allowance), allowanceUsd: usdAmount(tier.allowance_usd),
+      compute: text(tier.compute), review: text(tier.review), benefitsLabel: text(tier.benefits_label),
+      benefits: Array.isArray(tier.benefits) ? tier.benefits.slice(0, 16).flatMap(item => text(item) ?? []) : []
+    } } : {}),
+    ...(quota ? { quota: {
+      title: text(quota.title), status: text(quota.status), recovery: text(quota.recovery, 500),
+      at: timestamp(quota.at), historical: quota.state === 'historical'
+    } } : {}),
     fetchedAt: timestamp(data.fetched_at),
     cached: bool(data.cached),
     todayCostUsd: usdAmount(data.today_cost_usd),
@@ -137,6 +164,6 @@ export function toSnapshot(value: unknown, allowActions = false): DashboardSnaps
     standing: text(summary?.status) ?? text(standing.status),
     suspended: bool(standing.suspended),
     ...(local ? { localActions: true } : {}),
-    recent: sessions.flatMap(entry => recentRecord(entry, local))
+    recent: (primary ? sessions : sessions.slice(0, 20)).flatMap(entry => recentRecord(entry, local))
   }
 }

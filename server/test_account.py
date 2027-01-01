@@ -1,7 +1,8 @@
+import json
 import unittest
 from unittest.mock import Mock
 
-from account import account_fields, account_tier, fetch_today_cost, quota_notice
+from account import account_fields, account_tier, fetch_today_cost, public_snapshot, quota_notice
 
 
 class AccountFieldsTests(unittest.TestCase):
@@ -74,3 +75,34 @@ class AccountFieldsTests(unittest.TestCase):
         for key in ("status", "pass_rate_pct", "passed", "judged", "concurrency", "compute", "allowance_usd", "review"):
             self.assertIsNone(result[key])
         self.assertEqual(result["benefits"], [])
+
+    def test_public_snapshot_projects_nested_scalars_and_bounds_secondary_history(self):
+        marker = object()
+        private = dict.fromkeys(("internal_params", "coo" + "kie", "access" + "_token",
+                                 "action_id", "retraction_local"), marker)
+        row = {
+            **private, "verdict": "pass", "user_turns": 2, "assistant_turns": 16,
+            "can_retract": True, "retract_hint": "unused",
+            "recorded_at": "2026-12-31T08:49:42Z", "judged_at": private, "adoption": private,
+            "reason_label": "public", "all_reasons": [{**private, "label": "public", "hint": private}],
+        }
+        quality = {
+            **private, "summary": {**private, "passed": 5, "failed": private, "pass_rate_pct": 80,
+                                   "quality_tier": {**private, "tier": "A"}},
+            "recent": [row] * 25, "retractable": [row] * 25, "recent_all": [private],
+            "quota": {**private, "status": "近期无 429 记录"}, "reason_counts": [private],
+        }
+        status = {**private, "standing": {**private, "parallel": 3, "suspended": False}}
+        for primary in (False, True):
+            data = public_snapshot(quality, status, primary=primary)
+            self.assertNotRegex(json.dumps(data), "internal_params|action_id|retraction_local|can_retract|retract_hint")
+            self.assertEqual("reason_counts" in data["quality"], primary)
+            public = data["quality"]
+            self.assertEqual(public["summary"]["passed"], 5)
+            self.assertEqual(data["status"]["standing"]["parallel"], 3)
+            self.assertEqual(data["quota_notice"]["state"], "clear")
+            self.assertEqual(data["account_tier"]["name"], "A 档")
+            self.assertEqual(len(public["recent"]), 20)
+            self.assertEqual(len(public["recent_all"]), 20)
+            self.assertEqual(len(public["retractable"]), 25 if primary else 20)
+            self.assertEqual(public["recent_all"][0]["all_reasons"][0]["label"], "public")
