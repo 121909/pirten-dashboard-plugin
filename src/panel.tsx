@@ -34,8 +34,10 @@ const template = `<style>
   :root.light {--card:#fff;--muted:#586173;--border:#d6dce6;--accent:#1468cd;color-scheme:light}
   * {box-sizing:border-box}
   body {margin:0;padding:10px;font:13px/1.55 system-ui,sans-serif;color:var(--orca-foreground,CanvasText);overflow-wrap:anywhere}
+  #records {content-visibility:auto;contain:layout style}
   .account + .account {margin-top:18px;border-top:2px solid var(--border);padding-top:10px}
-  .account-name {font-size:14px}
+  .account-name {font-size:14px;line-height:1.35;min-width:0}
+  .account > .card:first-child {margin-top:0}
   h1 {margin:0;font-size:26px;line-height:1.25}
   p {margin:4px 0}
   .row {display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
@@ -43,6 +45,12 @@ const template = `<style>
   summary,button,input[type=checkbox] {cursor:pointer}
   summary {font-weight:600}
   details .card {border-width:1px 0 0;border-radius:0;padding:7px 0}
+  .session-details {overflow:hidden}
+  .session-scroll {max-height:280px;overflow:auto;overscroll-behavior:contain;padding:2px 4px 2px 0;scrollbar-color:var(--accent) transparent}
+  .session-scroll::-webkit-scrollbar {width:8px}
+  .session-scroll::-webkit-scrollbar-thumb {background:var(--border);border-radius:8px}
+  .session-scroll::-webkit-scrollbar-thumb:hover {background:var(--accent)}
+  .session-scroll > .card:first-of-type {margin-top:4px}
   .session-times {font-variant-numeric:tabular-nums;margin-top:4px}
   .muted,small,.card,summary {font-size:12px}
   .muted,small {color:var(--muted)}
@@ -60,6 +68,7 @@ const template = `<style>
 <div id="message" class="warning" role="status" hidden></div>
 <div id="credentials" hidden><label>Pirten Token<input id="secret" type="password" autocomplete="off" maxlength="16384" placeholder="粘贴 Token 或 JSON"></label><button id="saveSecret">保存 Token</button></div>
 <div id="remote" class="muted" hidden>${errors.remote}</div>
+<section id="records"></section>
 <details id="importAccount"><summary>导入账号</summary>
   <p class="muted">仅向 ${DEFAULT_ADDRESS} 新增附加账号。HTTP 明文传输，请仅在可信内网使用。</p>
   <p id="importHint" class="warning" hidden>请先保存默认 hostdzire 地址。</p>
@@ -70,7 +79,6 @@ const template = `<style>
   <div id="importStatus" role="status"></div>
 </details>
 <div id="actionStatus" role="status"></div>
-<section id="records"></section>
 <details><summary>看板地址</summary>
   <label>看板基础地址<input id="address" maxlength="2048"></label><button id="saveAddress">保存地址</button>
   <label>本地服务监听地址<input id="bind" maxlength="255"></label><button id="saveBind">保存监听地址</button>
@@ -200,8 +208,8 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       const hint = index > 0 ? '附加账号 · 只读' : actionable
         ? '仅冷静期内的可撤回会话允许操作。' : '当前只读 · 仅服务本机回环可撤回，Windows 不开放。'
       return `<section class="account">${heading}${overview(details)}
-        <details id="${esc(id)}" ${open ? 'open' : ''}><summary>会话操作 · ${details.recent.length} 条</summary>
-        <small>${hint}</small>${details.recent.map(entry => record(entry, actionable)).join('') || '<p>暂无记录</p>'}
+        <details id="${esc(id)}" class="session-details" ${open ? 'open' : ''}><summary>会话操作 · ${details.recent.length} 条</summary>
+        <div class="session-scroll" role="region" aria-label="会话操作列表"><small>${hint}</small>${details.recent.map(entry => record(entry, actionable)).join('') || '<p>暂无记录</p>'}</div>
         </details></section>`
     }
     get('records').innerHTML = current.accounts?.length

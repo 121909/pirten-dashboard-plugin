@@ -60,6 +60,30 @@ test('shows today’s spending and session actions, preserving collapse on refre
   }
 })
 
+test('keeps import after session actions and bounds the session list', async () => {
+  const actionId = 'b'.repeat(32)
+  const primary = { ...snapshotFixture.recent[0], actionId, deadline: Date.now() + 60_000 }
+  const snapshot: DashboardSnapshot = {
+    ...snapshotFixture,
+    localActions: true,
+    recent: [primary]
+  }
+  const view = await mountFrame(mockHost({ storage: { [ADDRESS_KEY]: DEFAULT_ADDRESS }, requests: {
+    'dashboard.read': () => ({ ok: true, snapshot })
+  } }))
+  try {
+    const importAccount = view.document.getElementById('importAccount')!
+    const records = view.document.getElementById('records')!
+    assert.ok(records.compareDocumentPosition(importAccount) & 4)
+    assert.equal(view.document.querySelectorAll('.session-scroll').length, 1)
+    assert.match(view.tree(), /\.session-scroll \{max-height:280px;overflow:auto/)
+    assert.equal(view.find({ text: '原因统计' }), null)
+    assert.ok(view.find({ text: '撤回' }))
+  } finally {
+    await view.unmount()
+  }
+})
+
 test('keeps the snapshot and manual error during a failed automatic retry, then displays recovery', async ({ mock }) => {
   mock.timers.enable({ apis: ['setInterval'] })
   let next: DashboardReply = { ok: true, snapshot: snapshotFixture }
