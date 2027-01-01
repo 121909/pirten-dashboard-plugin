@@ -1,5 +1,5 @@
 export const ADDRESS_KEY = 'dashboardAddress'
-export const DEFAULT_ADDRESS = 'http://127.0.0.1:8765'
+export const DEFAULT_ADDRESS = 'http://172.19.0.2:8765'
 export const BIND_HOST_KEY = 'dashboardBindHost'
 export const DEFAULT_BIND_HOST = '127.0.0.1'
 

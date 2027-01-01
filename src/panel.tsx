@@ -1,7 +1,7 @@
 import type { OrcaFrameApi } from 'orca/frame'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost } from './address'
-import type { DashboardSnapshot, GatewayReply, GatewaySnapshot, RecentRecord, TokenReply } from './protocol'
-import { accountGroups, escapeHtml as esc, orderKey, renderGraph } from './routes.js'
+import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
+const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
 
 const errors: Record<Extract<TokenReply, { ok: false }>['error'], string> = {
   unavailable: '无法连接 Pirten 看板。请检查地址和端口。本机自动启动需要 Python 3.10 或更新版本。',
@@ -13,11 +13,6 @@ const errors: Record<Extract<TokenReply, { ok: false }>['error'], string> = {
   remote: '请在远程看板所在机器上配置 Token。',
   address_changed: '看板地址已更改，请重新打开面板后再保存 Token。'
 }
-const gatewayWarnings = new Map([
-  ['unauthorized', '网关认证失败（401/403）'], ['rate_limited', '网关请求限流（429）'],
-  ['not_configured', '网关未配置'], ['upstream_error', '网关上游错误'],
-  ['invalid_response', '网关响应异常'], ['unreachable', '网关暂不可用']
-])
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false })
 const spendFormat = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4
@@ -62,9 +57,6 @@ const template = `<style>
 <div id="credentials" hidden><label>Pirten Token<input id="secret" type="password" autocomplete="off" maxlength="16384" placeholder="粘贴 Token 或 JSON"></label><button id="saveSecret">保存 Token</button></div>
 <div id="remote" class="muted" hidden>${errors.remote}</div>
 <div id="overview"></div>
-<h2>agent2api 网关 · 路由与限流</h2>
-<div id="notice" class="warning" role="status">正在读取网关…</div>
-<div id="updated" class="muted"></div><div id="graph"></div><section id="routes"></section>
 <section id="records"></section>
 <details><summary>看板地址</summary>
   <label>看板基础地址<input id="address" maxlength="2048"></label><button id="saveAddress">保存地址</button>
@@ -73,8 +65,6 @@ const template = `<style>
 </details>`
 
 const time = (value: number | null) => value == null ? '—' : dateFormat.format(value)
-const flag = (value: boolean | null) => value === null ? '—' : value ? '是' : '否'
-const limit = (value: number | null) => value === 0 ? '未设' : value ?? '—'
 const percent = (value: number | null) => value === null ? '—' : `${percentFormat.format(value)}%`
 const badge = (label: string, tone = 'neutral') => `<span class="badge ${tone}">${esc(label)}</span>`
 
@@ -102,27 +92,6 @@ function record(entry: RecentRecord) {
     ${at !== null ? `<div class="muted">${entry.judgedAt !== null ? '判定' : '记录'}于 ${time(at)}</div>` : ''}</div>`
 }
 
-function accountCard(account: GatewaySnapshot['accounts'][number]) {
-  return `<article class="card"><div class="row"><b>${esc(account.name)}</b>${badge(`可用 ${flag(account.available)}`, account.available === false ? 'danger' : account.available ? 'success' : 'neutral')}</div>
-    <p>${esc(account.provider)} · 通道 ${esc(account.channel ?? '—')} · 优先级 ${account.priority ?? '—'}</p>
-    <b>RPM ${limit(account.maxRpm)} · 并发 ${limit(account.maxConcurrent)} · 排队 ${account.rpmWaitSeconds ?? '—'} 秒</b>
-    <p class="muted">启用 ${flag(account.enabled)} · 可跳过 ${flag(account.allowRouteSkip)} · 低余额 ${esc(account.lowBalance)}</p>
-    <small>到期 ${time(account.expiresAt)}</small><p>限流规则：${esc(account.rules.join('；') || '—')}</p>
-    <b>近期 429${account.events.length ? '' : '：—'}</b>
-    ${account.events.map(event => `<p>${esc(event.detail)}</p><small>${time(event.at)} → ${time(event.resetAt)}${event.guessed ? '（估计）' : ''}</small>`).join('')}</article>`
-}
-
-function routes(value: GatewaySnapshot, closed: Set<string>) {
-  const lines = (values: string[]) => values.map(text => `<p>${esc(text)}</p>`).join('')
-  return `<div class="card"><b>模型路由 · 候选账号</b>
-    ${value.models.map(model => `<p><b>${esc(model.model)}</b> ${badge(model.state === '候选' ? '有候选账号' : model.state, model.state === '候选' ? 'success' : model.state === '限流中' ? 'warning' : 'neutral')}</p><p>${esc(model.candidates)}</p>`).join('') || '—'}</div>
-    <h2>上游账号与限流</h2>
-    ${accountGroups(value.graph, value.accounts).map(group => `<details data-group="${group.id}" ${closed.has(group.id) ? '' : 'open'}><summary title="${esc(group.title)}">${esc(group.title)}</summary>${group.accounts.map(accountCard).join('')}</details>`).join('') || '—'}
-    <h2>模型路由与可用 Key</h2>${lines(value.providers)}
-    ${value.keys.map(entry => `<div class="card"><b>${esc(entry.label)} · 在途 / 并发 ${entry.inFlight ?? '—'} / ${limit(entry.maxConcurrent)}</b>
-    ${lines(entry.routes)}<p class="muted">用量：${esc(entry.usage.join('；') || '—')}</p><small>上限：${esc(entry.limit)}</small></div>`).join('') || '—'}`
-}
-
 export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi, 'plugin' | 'storage'>) {
   doc.body.innerHTML = template
   const get = (id: string) => doc.getElementById(id)!
@@ -132,9 +101,6 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
   let address = DEFAULT_ADDRESS
   let busy = false, needsToken = false
   let snapshot: DashboardSnapshot | null = null
-  let gateway: GatewayReply | null = null
-  let requestId = 0, pending = false
-  let order: unknown = []
 
   function message(text: string) {
     get('message').hidden = !text
@@ -162,56 +128,8 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       if (!signal.aborted) controls()
     }
   }
-  function resetGateway() {
-    requestId++
-    pending = false
-    gateway = null
-    for (const id of ['updated', 'graph', 'routes']) get(id).replaceChildren()
-    get('notice').textContent = '正在读取网关…'
-  }
-  function saveOrder(next: string[]) {
-    order = next
-    const saved = next.length ? storage.set(orderKey, next) : storage.delete(orderKey)
-    void saved.catch(() => { get('notice').textContent = '无法保存排序，仅本次有效。' })
-  }
-  async function readGateway() {
-    if (pending || Date.now() < (gateway?.pause?.resumeAt ?? 0)) return
-    const id = ++requestId
-    pending = true
-    let reply: GatewayReply
-    try {
-      reply = await plugin.request('dashboard.gateway', undefined, { signal, timeoutMs: 15_000 })
-    } catch {
-      reply = { snapshot: null, pause: { reason: 'unreachable', resumeAt: null } }
-    }
-    if (signal.aborted || id !== requestId) return
-    pending = false
-    const previous = gateway?.snapshot
-    if (reply.pause) {
-      const delay = reply.pause.reason === 'unauthorized' ? 300_000 : 60_000
-      const resumeAt = (reply.pause.resumeAt ?? 0) > Date.now() ? reply.pause.resumeAt : Date.now() + delay
-      reply = { snapshot: reply.snapshot ?? previous ?? null, pause: { ...reply.pause, resumeAt } }
-    }
-    gateway = reply
-    const { snapshot: value, pause } = reply
-    get('notice').textContent = pause ? `${gatewayWarnings.get(pause.reason) ?? '网关暂不可用'} · 退避至 ${time(pause.resumeAt)}${value ? ' · 显示上次成功快照' : ''}` : ''
-    if (!value) return
-    get('updated').textContent = `更新于 ${time(value.fetchedAt)} · 缓存 ${flag(value.cached)} · 可用 Key ${value.usableKeyCount ?? '—'}`
-    if (value.fetchedAt != null && previous?.fetchedAt === value.fetchedAt) return
-    try {
-      const closed = new Set(Array.from(get('routes').querySelectorAll('details:not([open])'), item => item.getAttribute('data-group')!))
-      get('routes').innerHTML = routes(value, closed)
-      renderGraph(get('graph'), value.graph, order, saveOrder)
-    } catch {
-      get('notice').textContent = '网关响应异常'
-    }
-  }
   async function readSnapshot(automatic = false) {
-    const local = parseAddress(address)?.localPort != null
-    if (!local) void readGateway()
-    const reply = await plugin.request('dashboard.read', undefined, { signal, timeoutMs: 110_000 }).finally(() => {
-      if (local && !signal.aborted) void readGateway()
-    })
+    const reply = await plugin.request('dashboard.read', undefined, { signal, timeoutMs: 110_000 })
     if (signal.aborted) return
     if (!reply.ok) {
       needsToken ||= reply.error === 'need_token'
@@ -249,7 +167,6 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
     await storage.set(ADDRESS_KEY, next.origin)
     if (signal.aborted) return
     if (next.origin !== address) {
-      resetGateway()
       snapshot = null
       needsToken = false
       input('secret').value = ''
@@ -264,7 +181,6 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
     if (!next) return message('请输入合法的 IPv4 地址或 localhost，例如 127.0.0.1。')
     await storage.set(BIND_HOST_KEY, next)
     if (signal.aborted) return
-    resetGateway()
     input('bind').value = next
     bindHint()
     await readSnapshot()
@@ -273,14 +189,13 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
   get('refresh').onclick = () => refresh()
   get('auto').onchange = () => storage.set('autoRefresh', input('auto').checked).catch(() => message('无法保存刷新设置。'))
   void run('无法读取 Pirten 看板，请重试。', async () => {
-    const [saved, bind, auto, savedOrder] = await Promise.all([
-      storage.get(ADDRESS_KEY), storage.get(BIND_HOST_KEY), storage.get('autoRefresh'), storage.get(orderKey)
+    const [saved, bind, auto] = await Promise.all([
+      storage.get(ADDRESS_KEY), storage.get(BIND_HOST_KEY), storage.get('autoRefresh')
     ])
     if (signal.aborted) return
     address = input('address').value = parseAddress(saved)?.origin ?? DEFAULT_ADDRESS
     input('bind').value = parseBindHost(bind) ?? DEFAULT_BIND_HOST
     input('auto').checked = auto !== false
-    order = savedOrder
     bindHint()
     await readSnapshot()
   })

@@ -3,7 +3,7 @@ import {
   ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost
 } from './address'
 import { openCredentials } from './credentials'
-import { object, toGatewayReply, toSnapshot } from './dashboard'
+import { object, toSnapshot } from './dashboard'
 import { startLocalServer, type LocalServer } from './local-server'
 import type { DashboardReply, TokenReply } from './protocol'
 
@@ -21,12 +21,12 @@ function needsToken(body: unknown): boolean {
 }
 
 async function requestService(
-  origin: string, signal: AbortSignal, server?: LocalServer, token?: string, resource: 'data' | 'gateway' = 'data'
+  origin: string, signal: AbortSignal, server?: LocalServer, token?: string
 ): Promise<ServiceReply> {
   let response: Response
   try {
-    const timeout = resource === 'gateway' ? 12_000 : token !== undefined ? 110_000 : server ? 85_000 : 5_000
-    response = await fetch(`${origin}/api/${token === undefined ? resource : 'token'}`, {
+    const timeout = token !== undefined ? 110_000 : server ? 85_000 : 5_000
+    response = await fetch(`${origin}/api/${token === undefined ? 'data' : 'token'}`, {
       method: token === undefined ? 'GET' : 'POST',
       headers: token === undefined ? server?.headers : { ...server?.headers, 'Content-Type': 'application/json' },
       body: token === undefined ? undefined : JSON.stringify({ token }),
@@ -37,7 +37,7 @@ async function requestService(
   } catch {
     return { ok: false, error: 'unavailable' }
   }
-  if (!response.ok && (resource === 'gateway' || response.status !== 401)) {
+  if (!response.ok && response.status !== 401) {
     return { ok: false, error: 'http', status: response.status }
   }
 
@@ -137,13 +137,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('dashboard.read', () => {
     inFlight ??= run(readDashboard).finally(() => { inFlight = undefined })
     return inFlight
-  })
-  orca.panels.handle('dashboard.gateway', async () => {
-    const { address, bindHost } = await getConfig()
-    const server = owned?.running() && address.localPort && owned.bindHost === bindHost
-      && new URL(owned.origin).port === new URL(address.origin).port ? owned : undefined
-    const reply = await requestService(server?.origin ?? address.origin, lifetime.signal, server, undefined, 'gateway')
-    return reply.ok ? toGatewayReply(reply.body) : toGatewayReply(null, reply.status)
   })
   orca.panels.handle('dashboard.saveToken', input => run(() => saveToken(input)))
   shutdown = async () => {

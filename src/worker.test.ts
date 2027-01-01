@@ -6,50 +6,39 @@ import { promisify } from 'node:util'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import { openCredentials } from './credentials'
-import { toGatewayReply, toSnapshot } from './dashboard'
-import { apiFixture, fixtureOnly, gatewayFixture, snapshotFixture } from './test-fixture'
+import { toSnapshot } from './dashboard'
+import { apiFixture, fixtureOnly, snapshotFixture } from './test-fixture'
 import { mountFrame } from './test-panel'
 import * as main from './worker'
 
 const exec = promisify(execFile)
 
-test('reads gateway via configured dashboard GET, strips sensitive fields and keeps failures private', async () => {
+test('reads only hostdzire quality data and renders no gateway after opening and refreshing', async () => {
   const originalFetch = globalThis.fetch
-  const address = 'https://remote.example:8765'
-  const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: address } }) })
-  const marker = `sk-${fixtureOnly}`
   const calls: string[] = []
+  const host = mockHost()
+  globalThis.fetch = async url => {
+    calls.push(String(url))
+    return Response.json(apiFixture)
+  }
+  const worker = await mountWorker(main, { host })
+  let view: Awaited<ReturnType<typeof mountFrame>> | undefined
   try {
-    globalThis.fetch = async (url, init) => {
-      calls.push(`${init?.method} ${url}`)
-      assert.equal(init?.credentials, 'omit')
-      assert.equal(init?.redirect, 'error')
-      assert.equal(init?.body, undefined)
-      assert.ok(init?.signal)
-      return Response.json({ ...gatewayFixture,
-        accounts: [null, ...gatewayFixture.accounts, { name: `test ${marker}`, password: fixtureOnly }],
-        keys: [{ ...gatewayFixture.keys[0], label: marker, allowedModels: [marker], usageLimit: { [marker]: 42 } }],
-        modelsByProvider: { [marker]: [marker] }, polling: { state: 'paused', reason: marker }
-      })
-    }
-    const result = await worker.request('dashboard.gateway')
-    assert.deepEqual(calls, [`GET ${address}/api/gateway`])
-    assert.equal(result.snapshot?.accounts.length, 3)
-    assert.equal(result.snapshot?.keys[0].label, 'Key #1')
-    assert.equal(result.snapshot?.fetchedAt, gatewayFixture.fetched_at * 1000)
-    assert.equal(JSON.stringify(result).includes(fixtureOnly), false)
-    for (const status of [401, 403, 429, 503]) {
-      globalThis.fetch = async () => Response.json({ need_token: true, error: marker }, { status })
-      assert.deepEqual(await worker.request('dashboard.gateway'), toGatewayReply(null, status))
-    }
-    globalThis.fetch = async () => { throw new DOMException(marker, 'TimeoutError') }
-    assert.deepEqual(await worker.request('dashboard.gateway'), { snapshot: null, pause: { reason: 'unreachable', resumeAt: null } })
-    globalThis.fetch = async () => new Response(marker)
-    assert.deepEqual(await worker.request('dashboard.gateway'), toGatewayReply(null))
+    assert.equal(DEFAULT_ADDRESS, 'http://172.19.0.2:8765')
+    view = await mountFrame(host)
+    await view.press({ text: '刷新' })
+    assert.deepEqual(calls, [`${DEFAULT_ADDRESS}/api/data`, `${DEFAULT_ADDRESS}/api/data`])
+    assert.match(view.tree(), /今日消费/)
+    assert.match(view.tree(), /并发档位/)
+    assert.ok(!/agent2api|路由|网关/.test(view.tree()))
+    assert.equal(view.document.querySelector('#graph'), null)
+    assert.equal(view.document.querySelector('#routes'), null)
+    assert.deepEqual(view.errors, [])
     assert.deepEqual(worker.logs, [])
   } finally {
-    globalThis.fetch = originalFetch
+    await view?.unmount()
     await worker.deactivate()
+    globalThis.fetch = originalFetch
   }
 })
 
@@ -182,7 +171,7 @@ test('worker reads the default endpoint without credentials, redirects or duplic
     const replies = await Promise.all([worker.request('dashboard.read'), worker.request('dashboard.read')])
     for (const reply of replies) assert.deepEqual(reply, { ok: true, snapshot: snapshotFixture })
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].url, 'http://127.0.0.1:8765/api/data')
+    assert.equal(calls[0].url, `${DEFAULT_ADDRESS}/api/data`)
     assert.equal(calls[0].init?.method, 'GET')
     assert.equal(calls[0].init?.credentials, 'omit')
     assert.equal(calls[0].init?.redirect, 'error')
@@ -223,13 +212,13 @@ test('worker reports fixed errors and releases a failed request for retry', asyn
 
 test('distinguishes missing and expired tokens and returns only a boolean after a local save', async () => {
   const originalFetch = globalThis.fetch
-  const worker = await mountWorker(main)
+  const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: 'http://127.0.0.1:8765' } }) })
   let data = { ok: false, need_token: true, error: fixtureOnly }
   const token = JSON.stringify({ auth_token: fixtureOnly, userAgent: 'synthetic-browser' })
   try {
     globalThis.fetch = async (url, init) => {
       if (init?.method === 'POST') {
-        assert.equal(String(url), `${DEFAULT_ADDRESS}/api/token`)
+        assert.equal(String(url), `http://127.0.0.1:8765/api/token`)
         assert.equal(init?.redirect, 'error')
         assert.deepEqual(JSON.parse(String(init?.body)), { token })
         return Response.json(apiFixture)
@@ -240,7 +229,7 @@ test('distinguishes missing and expired tokens and returns only a boolean after 
     data = { ok: false, need_token: false, error: `Token 已失效: ${fixtureOnly}` }
     assert.deepEqual(await worker.request('dashboard.read'), { ok: false, error: 'need_token' })
     assert.deepEqual(
-      await worker.request('dashboard.saveToken', { address: DEFAULT_ADDRESS, token }),
+      await worker.request('dashboard.saveToken', { address: 'http://127.0.0.1:8765', token }),
       { ok: true, tokenConfigured: true }
     )
     assert.deepEqual(worker.host.data().secrets, {})
@@ -355,17 +344,10 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
   const worker = await mountWorker(main, { host })
   const originalFetch = globalThis.fetch
   const healthPids: number[] = []
-  const gatewayOrigins: string[] = []
-  let serviceOptions: RequestInit | undefined
+  const dataOrigins: string[] = []
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith('/api/gateway')) {
-      if (init?.method === 'GET' && init.headers && init.headers === serviceOptions?.headers) {
-        gatewayOrigins.push(new URL(String(url)).origin)
-      }
-      return Response.json(gatewayFixture)
-    }
     const response = await originalFetch(url, init)
-    if (String(url).endsWith('/api/data')) serviceOptions = init
+    if (String(url).endsWith('/api/data')) dataOrigins.push(new URL(String(url)).origin)
     if (String(url).endsWith('/api/health')) {
       const body = await response.clone().json() as { pid?: number }
       if (typeof body.pid === 'number') healthPids.push(body.pid)
@@ -380,7 +362,7 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
     await view.press({ text: '保存监听地址' })
     assert.ok(healthPids.length >= 2)
     assert.notEqual(healthPids[0], healthPids.at(-1))
-    assert.deepEqual(gatewayOrigins, [port.origin.replace('127.0.0.1', bindHost), port.origin])
+    assert.deepEqual(dataOrigins, [port.origin.replace('127.0.0.1', bindHost), port.origin])
   } finally {
     await view?.unmount()
     globalThis.fetch = originalFetch
