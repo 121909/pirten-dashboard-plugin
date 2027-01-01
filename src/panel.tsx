@@ -1,5 +1,6 @@
 import type { OrcaFrameApi } from 'orca/frame'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost } from './address'
+import type { AccountStatus } from './protocol'
 import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
 
@@ -68,11 +69,31 @@ const time = (value: number | null) => value == null ? '—' : dateFormat.format
 const percent = (value: number | null) => value === null ? '—' : `${percentFormat.format(value)}%`
 const badge = (label: string, tone = 'neutral') => `<span class="badge ${tone}">${esc(label)}</span>`
 
+const resumeLabels = {
+  retry_after: '上游 Retry-After', upstream_reset: '上游重置时间',
+  beijing_midnight: '北京时间零点', retry_backoff: '恢复探测失败，稍后重试'
+}
+
+function accountRow(account: AccountStatus, index: number) {
+  const label = `${index === 0 ? '主账号' : `账号 ${index + 1}`} · ${account.prefix ? `${account.prefix}…` : '未提供用户名'}`
+  const paused = account.polling === 'paused'
+  const status = paused ? `${account.limited ? '429 / 限流 · ' : ''}暂停轮询`
+    : account.state === 'login' ? '需重新登录' : account.state === 'loading' ? '读取中'
+      : account.state !== 'ready' ? '读取失败' : account.polling === 'active' ? '轮询正常 · 未限流' : '轮询状态未知'
+  const recovery = paused ? `<p>下次探测：${time(account.resumeAt)}${account.resumeSource ? ` · ${resumeLabels[account.resumeSource]}` : ''}</p>` : ''
+  const metrics = index && account.state === 'ready'
+    ? `<small>通过率 ${percent(account.passRate)} · 并发 ${account.concurrency ?? '—'} · 今日 ${account.todayCostUsd === null ? '—' : spendFormat.format(account.todayCostUsd)}</small>` : ''
+  return `<div class="card"><div class="row"><b>${esc(label)}</b>${badge(status, paused || account.state !== 'ready' ? 'warning' : 'neutral')}</div>
+    ${recovery}${account.suspended ? badge('账号已暂停', 'danger') : ''}${paused ? badge(account.cached ? '上次缓存' : '暂无快照') : ''}${metrics}</div>`
+}
+
 function overview(value: DashboardSnapshot) {
+  const accounts = value.accounts?.map(accountRow).join('') ?? ''
+  if (value.accounts?.length && value.accounts[0].state !== 'ready') return accounts
   const suspended = value.suspended || value.standing === 'suspended'
   const standing = suspended ? '已暂停' : standingLabels.get(value.standing ?? '') ?? (value.suspended === false ? '未暂停' : '状态未知')
   const metrics = [['通过', value.passed], ['未通过', value.failed], ['已判定', value.judged], ['待判定', value.pending]]
-  return `<div class="row"><small>获取于 ${time(value.fetchedAt)}</small>${badge(value.cached === null ? '缓存未知' : value.cached ? '缓存' : '非缓存')}</div>
+  return `${accounts}<div class="row"><small>获取于 ${time(value.fetchedAt)}</small>${badge(value.cached === null ? '缓存未知' : value.cached ? '缓存' : '非缓存')}</div>
     <section class="card"><div class="row"><b>质量通过率</b>${badge(standing, suspended ? 'danger' : ['warning', 'hold'].includes(value.standing ?? '') ? 'warning' : 'neutral')}</div>
     <div class="row"><h1>${percent(value.passRate)}</h1><span>目标 ${percent(value.passTarget)}</span>
     ${value.holdTarget === null ? '' : `<small>维持线 ${percent(value.holdTarget)}</small>`}</div>
@@ -141,6 +162,10 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
     input('secret').value = ''
     message('')
     get('overview').innerHTML = overview(snapshot)
+    if (snapshot.accounts?.length && snapshot.accounts[0].state !== 'ready') {
+      get('records').replaceChildren()
+      return
+    }
     const expanded = (id: string) => doc.getElementById(id)?.hasAttribute('open') ? 'open' : ''
     get('records').innerHTML = `${snapshot.reasons.length ? `<details id="reasons" ${expanded('reasons')}><summary>原因统计</summary>${snapshot.reasons.map(item => `<p>${esc(item.label)} · ${item.count}</p>`).join('')}</details>` : ''}
       <details id="recent" ${expanded('recent')}><summary>最近记录 · ${snapshot.recent.length} 条</summary>${snapshot.recent.map(record).join('') || '<p>暂无记录</p>'}</details>`

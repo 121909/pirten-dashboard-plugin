@@ -97,8 +97,7 @@ class ServerPayloadTests(unittest.TestCase):
         for module in (root_server, local_server):
             with patch.object(module, "read_creds", return_value={"auth_token": "example-pass-token", "user_agent": "test-ua"}), \
                  patch.object(module, "fetch_json", side_effect=fake_fetch), \
-                 patch.object(module, "fetch_today_cost", return_value=1.25), \
-                 patch.dict(module._cache, {"ts": 0.0, "data": None}, clear=True):
+                 patch.object(module, "fetch_today_cost", return_value=1.25):
                 payload = module.get_data(force=True)
             self.assertTrue(payload["ok"])
             quality = payload["quality"]
@@ -108,7 +107,10 @@ class ServerPayloadTests(unittest.TestCase):
             ])
             # Legacy field stays exactly what upstream returned for check-quality.sh.
             self.assertEqual([r["verdict"] for r in quality["recent"]], ["pass", "pass"])
-            self.assertEqual(quality["recent"][0]["retract_token"], "example-pass-secret")
+            if module is root_server:
+                self.assertNotIn("retract_token", str(payload))
+            else:
+                self.assertEqual(quality["recent"][0]["retract_token"], "example-pass-secret")
 
 
 if __name__ == "__main__":

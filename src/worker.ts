@@ -100,8 +100,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const reply = await connect((await getConfig()).address)
       if (!reply.ok) return { ok: false, error: reply.error }
       if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
-      if (needsToken(reply.body)) return { ok: false, error: 'need_token' }
       const snapshot = toSnapshot(reply.body)
+      if (!snapshot?.accounts && needsToken(reply.body)) return { ok: false, error: 'need_token' }
       return snapshot ? { ok: true, snapshot } : { ok: false, error: 'invalid' }
     } catch {
       return { ok: false, error: 'credentials' }

@@ -1,4 +1,4 @@
-import type { DashboardSnapshot, RecentRecord } from './protocol'
+import type { AccountStatus, DashboardSnapshot, RecentRecord } from './protocol'
 
 export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -69,16 +69,43 @@ function reasonCount(value: unknown): DashboardSnapshot['reasons'] {
   return label !== null && total !== null ? [{ label, count: total }] : []
 }
 
+function accountStatus(value: unknown): AccountStatus[] {
+  const data = object(value)
+  if (!data || typeof data.ok !== 'boolean') return []
+  const polling = object(data.polling)
+  const state = polling?.state
+  const source = polling?.resume_source
+  const prefix = typeof data.username_prefix === 'string' ? Array.from(data.username_prefix.trim()).slice(0, 3).join('') : ''
+  return [{
+    prefix: prefix || null,
+    state: data.ok ? 'ready' : data.state === 'login' || data.state === 'loading' ? data.state : 'unavailable',
+    polling: state === 'paused' || state === 'active' ? state : 'unknown',
+    limited: state === 'paused' && polling?.reason === 'rate_limited',
+    resumeAt: timestamp(polling?.resume_at),
+    resumeSource: source === 'retry_after' || source === 'upstream_reset' || source === 'beijing_midnight'
+      || source === 'retry_backoff' ? source : null,
+    suspended: data.suspended === true,
+    cached: data.cached === true,
+    passRate: percent(data.pass_rate_pct),
+    concurrency: count(data.concurrency),
+    todayCostUsd: usdAmount(data.today_cost_usd)
+  }]
+}
+
 /** Project the API response onto the fields the sidebar displays. */
 export function toSnapshot(value: unknown): DashboardSnapshot | null {
   const data = object(value)
-  if (data?.ok !== true) return null
+  if (!data || typeof data.ok !== 'boolean') return null
+  const accounts = Array.isArray(data.accounts) ? data.accounts.slice(0, 8).flatMap(accountStatus) : []
+  if (!accounts.length && (object(data.polling)?.state === 'paused' || (data.ok && (data.polling || data.username_prefix)))) {
+    accounts.push(...accountStatus(data))
+  }
 
-  const quality = object(data.quality)
+  const quality = data.ok ? object(data.quality) : undefined
   const summary = object(quality?.summary)
   const qualityStanding = object(quality?.standing)
-  const statusStanding = object(object(data.status)?.standing)
-  if (!summary && !statusStanding && !qualityStanding) return null
+  const statusStanding = data.ok ? object(object(data.status)?.standing) : undefined
+  if (!accounts.length && !summary && !statusStanding && !qualityStanding) return null
 
   const standing = { ...qualityStanding, ...statusStanding }
   const reasons = Array.isArray(quality?.reason_counts) ? quality.reason_counts : []
@@ -88,6 +115,7 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
     : (Array.isArray(quality?.recent) ? quality.recent : [])
 
   return {
+    ...(accounts.length ? { accounts } : {}),
     fetchedAt: timestamp(data.fetched_at),
     cached: bool(data.cached),
     todayCostUsd: usdAmount(data.today_cost_usd),

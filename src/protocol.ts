@@ -9,7 +9,22 @@ export type RecentRecord = {
   recordedAt: number | null
 }
 
+export type AccountStatus = {
+  prefix: string | null
+  state: 'ready' | 'loading' | 'login' | 'unavailable'
+  polling: 'paused' | 'active' | 'unknown'
+  limited: boolean
+  resumeAt: number | null
+  resumeSource: 'retry_after' | 'upstream_reset' | 'beijing_midnight' | 'retry_backoff' | null
+  suspended: boolean
+  cached: boolean
+  passRate: number | null
+  concurrency: number | null
+  todayCostUsd: number | null
+}
+
 export type DashboardSnapshot = {
+  accounts?: AccountStatus[]
   fetchedAt: number | null
   cached: boolean | null
   todayCostUsd: number | null

@@ -120,7 +120,7 @@ class DashboardHttpTests(unittest.TestCase):
         self.upstream.limit_body = b"Too many requests"
         self.upstream.responses = {
             QUALITY: (200, {"summary": {"passed": 10}}),
-            STATUS: (200, {"standing": {}}),
+            STATUS: (200, {"standing": {}, "username": "example-account"}),
             USAGE: (200, {"data": {"today_actual_cost": 1.25}}),
         }
         self.addCleanup(self.upstream.server_close)
@@ -129,6 +129,7 @@ class DashboardHttpTests(unittest.TestCase):
         with patch.dict(os.environ, {"DASH_STATE_DIR": state.name, "PIRTEN_TOKEN": "example-pass"}):
             self.module = load_dashboard(Path(os.environ.get("DASH_TEST_ENTRY", BASE / "server.py")))
         self.module.ORIGIN = upstream_url
+        self.file_reader = self.module.read_creds
         creds = patch.dict(os.environ, {"PIRTEN_TOKEN": "example-pass"})
         creds.start()
         self.addCleanup(creds.stop)
@@ -149,6 +150,71 @@ class DashboardHttpTests(unittest.TestCase):
     def set_latest(self):
         self.upstream.limited_path = None
         self.upstream.responses[QUALITY] = (200, {"summary": {"passed": 11}})
+
+    def test_profile_prefix_is_cached_and_never_returns_identity_fields(self):
+        self.upstream.responses[STATUS] = (200, {"standing": {}})
+        self.upstream.responses["/api/v1/auth/me"] = (200, {"data": {"username": "山河🌟示例"}})
+        self.upstream.responses[QUALITY] = (200, {
+            "summary": {"passed": 10}, "recent": [{"username": "private-name", "auth_token": "example-pass"}],
+        })
+        data = self.request()
+        self.assertEqual(data["username_prefix"], "山河🌟")
+        self.assertEqual(data["accounts"][0]["username_prefix"], "山河🌟")
+        self.assertNotRegex(str(data), "示例|private-name|example-pass")
+        self.request("/api/data?refresh=1")
+        self.assertEqual(self.upstream.calls.count("/api/v1/auth/me"), 1)
+        self.assertEqual(self.module.username_prefix("abc"), "ab")
+        self.assertIsNone(self.module.username_prefix("x"))
+
+    def test_login_prefix_fallback_never_includes_domain(self):
+        self.upstream.responses[STATUS] = (200, {"standing": {}})
+        self.upstream.responses["/api/v1/auth/me"] = (200, {"data": {"username": "", "email": "demo-user@example.org"}})
+        data = self.request()
+        self.assertEqual(data["accounts"][0]["username_prefix"], "dem")
+        self.assertNotRegex(str(data), "demo-user|example.org")
+        self.assertIsNone(self.module.username_prefix("x@example.org"))
+
+    def test_account_files_and_pauses_are_independent(self):
+        module = self.module
+        directory = module.STATE_DIR
+        extra = directory / "accounts.d" / "second"
+        extra.mkdir(parents=True)
+        invalid = extra.parent / "third"
+        invalid.mkdir()
+        (invalid / module.CRED_FILE.name).write_text("not JSON", encoding="utf-8")
+        module.write_creds({"username": "example-one", "auth_token": "example-first"})
+        module.write_creds({"username": "安静的示例", "auth_token": "example-second"}, extra / module.CRED_FILE.name)
+        module.accounts = module.load_accounts(directory)
+        module.primary = module.accounts[0]
+        self.addCleanup(module.pool.shutdown)
+        original = module.fetch_json
+        limited = True
+
+        def fake_response(path, session, ua, **options):
+            if session == "example-second" and limited:
+                raise module.UpstreamRateLimited(RateLimit(time.time() + 120, "retry_after"))
+            return original(path, session, ua, **options)
+
+        with patch.object(module, "read_creds", new=self.file_reader), \
+             patch.object(module, "fetch_json", side_effect=fake_response):
+            data = self.request()
+            main, second, third = data["accounts"]
+            self.assertEqual([main["username_prefix"], second["username_prefix"]], ["exa", "安静的"])
+            self.assertTrue(main["ok"])
+            self.assertEqual(second["polling"]["state"], "paused")
+            self.assertFalse(second["ok"])
+            self.assertEqual(third["state"], "unavailable")
+            self.assertNotRegex(str(data), "example-|示例|second|third")
+            self.assertIsNone(load_pause(module.PAUSE_FILE))
+            self.assertEqual(load_pause(extra / module.PAUSE_FILE.name).source, "retry_after")
+            reloaded = module.load_accounts(directory)[1].get_data()
+            self.assertEqual(reloaded["username_prefix"], "安静的")
+            self.assertEqual(reloaded["polling"], second["polling"])
+            limited = False
+            again = self.request("/api/data?refresh=1")
+            self.assertEqual(again["accounts"][1], second)
+            self.assertTrue(module.accounts[1].probe_manually()["ok"])
+            self.assertEqual(self.request()["accounts"][1]["polling"]["state"], "active")
 
     def test_pause_serves_cache_and_manual_success_restores_polling(self):
         original = self.request()
@@ -196,7 +262,7 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertFalse(limited["cached"])
         self.assertEqual(limited["polling"]["state"], "paused")
         self.set_latest()
-        threading.Thread(target=self.module.resume_polling_at_deadline, daemon=True).start()
+        threading.Thread(target=self.module.primary.resume_polling_at_deadline, daemon=True).start()
         for _ in range(3):
             self.assertEqual(self.request(), limited)
         self.assertEqual(self.upstream.calls, [QUALITY])
@@ -211,7 +277,7 @@ class DashboardHttpTests(unittest.TestCase):
     def test_limit_from_status_or_usage_stops_requests(self):
         for path, calls in [(STATUS, [QUALITY, STATUS]), (USAGE, [QUALITY, STATUS, USAGE])]:
             with self.subTest(path=path):
-                self.module._pause = None
+                self.module.primary.pause = None
                 self.upstream.calls.clear()
                 self.upstream.limited_path = path
                 self.upstream.limit_status = 403
@@ -225,7 +291,7 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertEqual(self.request("/api/token", {"token": "example-new", "ua": "test-ua"})["polling"]["state"], "paused")
         self.assertEqual(self.upstream.calls, [STATUS])
         self.upstream.calls.clear()
-        self.module._pause = None
+        self.module.primary.pause = None
         self.upstream.limited_path = AUTH_REFRESH
         self.upstream.responses[QUALITY] = (401, {})
         with patch.object(self.module, "read_creds", return_value={"auth_token": "example-pass", "refresh_token": "example-refresh"}):

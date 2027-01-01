@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,7 +22,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 # The production supervisor starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE / "server"))
-from account import account_fields, fetch_today_cost, recent_all
+from account import account_fields, as_dict, fetch_today_cost, recent_all
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
 
 HOST = os.environ.get("DASH_HOST", "0.0.0.0")
@@ -36,22 +37,22 @@ DEFAULT_UA = (
 )
 
 
-def read_creds() -> dict:
+def read_creds(path=CRED_FILE) -> dict:
     env_tok = os.environ.get("PIRTEN_TOKEN", "").strip()
-    if env_tok:
+    if path == CRED_FILE and env_tok:
         return {"auth_token": env_tok, "user_agent": os.environ.get("PIRTEN_UA", DEFAULT_UA)}
-    if CRED_FILE.exists():
-        return json.loads(CRED_FILE.read_text(encoding="utf-8"))
+    if path.exists():
+        return as_dict(json.loads(path.read_text(encoding="utf-8")))
     return {}
 
 
-def write_creds(creds: dict) -> None:
-    with tempfile.NamedTemporaryFile(dir=CRED_FILE.parent, mode="w", encoding="utf-8", delete=False) as file:
+def write_creds(creds: dict, path=CRED_FILE) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as file:
         temp = Path(file.name)
         try:
             json.dump(creds, file, indent=2)
             file.close()
-            temp.replace(CRED_FILE)
+            temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -96,7 +97,7 @@ def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict
     return read_upstream(req, timeout)
 
 
-def try_refresh(creds: dict) -> dict | None:
+def try_refresh(creds: dict, path: Path) -> dict | None:
     rt = (creds.get("refresh_token") or "").strip()
     if not rt:
         return None
@@ -120,163 +121,269 @@ def try_refresh(creds: dict) -> dict | None:
             creds["auth_token"] = data["access_token"]
             if data.get("refresh_token"):
                 creds["refresh_token"] = data["refresh_token"]
-            write_creds(creds)
+            write_creds(creds, path)
             return creds
     except (OSError, ValueError):
         return None
     return None
 
 
-_cache: dict = {"ts": 0.0, "data": None}
 TTL = 20
 PROBE_BACKOFF = 60
-_polling_changed = threading.Condition()
-_pause = None
-_probe_generation = 0
+MAX_ACCOUNTS = 8
 
 
-def set_pause(pause):
-    global _pause
-    previous = _pause
-    _pause = pause
-    save_pause(PAUSE_FILE, pause)
-    _polling_changed.notify_all()
-    if pause and pause.source != "retry_backoff":
-        print(f"Pirten polling paused until {pause.resume_at:.3f} ({pause.source})", flush=True)
-    elif previous and pause is None:
-        print("Pirten polling resumed after a successful refresh", flush=True)
+def username_prefix(value):
+    name = value.partition("@")[0].strip() if isinstance(value, str) else ""
+    return name[:3] if len(name) > 3 else name[:-1] or None
 
 
-def polling_payload(payload):
-    pause = _pause
-    return {
-        **payload,
-        "polling": {
-            "state": "paused" if pause else "active",
-            "reason": "rate_limited" if pause else None,
-            "resume_at": pause.resume_at if pause else None,
-            "resume_source": pause.source if pause else None,
-        },
-    }
+def public_data(value):
+    if isinstance(value, list):
+        return [public_data(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        field = key.lower().replace("_", "").replace("-", "")
+        if field in ("user", "username", "email", "profile", "credentials", "authorization"):
+            continue
+        if any(part in field for part in ("token", "cookie", "password", "secret", "apikey")):
+            continue
+        result[key] = public_data(item)
+    return result
 
 
-def get_data(force: bool = False) -> dict:
-    with _polling_changed:
-        if _pause:
-            return paused_snapshot()
-        if not force and _cache["data"] and time.time() - _cache["ts"] < TTL:
-            return polling_payload({**_cache["data"], "cached": True})
-        return refresh_data()
-
-
-def paused_snapshot():
-    cached = _cache["data"]
-    return polling_payload({**cached, "cached": True} if cached else {"ok": False, "cached": False})
-
-
-def refresh_data():
-    # The condition lock serializes all upstream traffic, including probes and
-    # credential validation, so no queued refresh can slip past a new pause.
-    try:
-        payload = fetch_snapshot()
-    except UpstreamRateLimited as error:
-        set_pause(error.limit)
-        return paused_snapshot()
-    except (OSError, ValueError, HTTPException):
-        payload = {"ok": False, "error": "暂时无法拉取上游数据"}
-    if payload["ok"]:
-        if _pause:
-            set_pause(None)
-    elif _pause:
-        # A failed early manual probe must not shorten the existing wait.
-        if _pause.resume_at <= time.time():
-            set_pause(RateLimit(time.time() + PROBE_BACKOFF, "retry_backoff"))
-        return paused_snapshot()
-    return polling_payload(payload)
-
-
-def probe_manually():
-    global _probe_generation
-    observed_generation = _probe_generation
-    observed_pause = _pause
-    with _polling_changed:
-        if observed_pause is not None and observed_pause is _pause and observed_generation == _probe_generation:
+class AccountMonitor:
+    def __init__(self, directory):
+        self.path = directory / CRED_FILE.name
+        self.pause_path = directory / PAUSE_FILE.name
+        self.pause = load_pause(self.pause_path)
+        self.changed = threading.Condition()
+        self.probe_generation = 0
+        self.cache = {"ts": 0.0, "data": None}
+        self.prefix = None
+        if self.pause:
             try:
-                return refresh_data()
-            finally:
-                _probe_generation += 1
-        if _pause:
-            return paused_snapshot()
-        cached = _cache["data"]
-        return polling_payload({**cached, "cached": True} if cached else {"ok": False, "cached": False})
+                self.prefix = username_prefix(read_creds(self.path).get("username"))
+            except (OSError, ValueError):
+                pass
+        self.next_profile_check = 0
+        self.pending = None
+        self.scheduling = threading.Lock()
+
+    def identify(self, status, session, ua):
+        name = status.get("username") or as_dict(status.get("user")).get("username")
+        if name:
+            self.prefix = username_prefix(name)
+        elif not self.prefix and time.time() >= self.next_profile_check:
+            self.next_profile_check = time.time() + 600
+            try:
+                code, profile = fetch_json("/api/v1/auth/me", session, ua, timeout=2)
+                if code == 200:
+                    user = as_dict(profile.get("data")) or profile
+                    self.prefix = username_prefix(user.get("username") or user.get("email"))
+            except (OSError, ValueError, HTTPException):
+                pass
 
 
-def resume_polling_at_deadline():
-    with _polling_changed:
-        while True:
-            if not _pause:
-                _polling_changed.wait()
-                continue
-            remaining = _pause.resume_at - time.time()
-            if remaining > 0:
-                _polling_changed.wait(min(remaining, 60))
-                continue
-            refresh_data()
+    def schedule(self, force):
+        with self.scheduling:
+            if self.pending is None or self.pending.done():
+                self.pending = pool.submit(self.get_data, force)
+            return self.pending
 
+    def set_pause(self, pause):
+        previous = self.pause
+        self.pause = pause
+        save_pause(self.pause_path, pause)
+        self.changed.notify_all()
+        if pause and pause.source != "retry_backoff":
+            print(f"Pirten polling paused until {pause.resume_at:.3f} ({pause.source})", flush=True)
+        elif previous and pause is None:
+            print("Pirten polling resumed after a successful refresh", flush=True)
 
-def fetch_snapshot() -> dict:
-
-    creds = read_creds()
-    token = (creds.get("auth_token") or "").strip()
-    ua = creds.get("user_agent") or DEFAULT_UA
-    if not token:
-        return {"ok": False, "need_token": True, "error": "尚未配置登录 Token，请在下方粘贴 auth_token"}
-
-    qs, q = fetch_json("/contribute/quality?limit=20", token, ua)
-    ss, s = fetch_json("/contribute/status", token, ua)
-    if qs == 401 or ss == 401:
-        creds = try_refresh(creds)
-        if creds:
-            token = creds["auth_token"]
-            qs, q = fetch_json("/contribute/quality?limit=20", token, ua)
-            ss, s = fetch_json("/contribute/status", token, ua)
-    if qs == 401 or ss == 401:
+    def polling_payload(self, payload):
+        pause = self.pause
         return {
-            "ok": False,
-            "need_token": True,
-            "error": "Token 已失效（或 UA 不匹配导致被拒），请在下方粘贴新的 auth_token",
+            **payload,
+            "username_prefix": self.prefix,
+            "polling": {
+                "state": "paused" if pause else "active",
+                "reason": "rate_limited" if pause else None,
+                "resume_at": pause.resume_at if pause else None,
+                "resume_source": pause.source if pause else None,
+            },
         }
-    if qs != 200 or ss != 200:
-        msg = (q.get("message") or q.get("error") or f"HTTP {qs}/{ss}")
-        return {"ok": False, "error": f"拉取失败: {msg}"}
 
-    quality = {**q, "recent_all": recent_all(q)} if isinstance(q, dict) else q
-    payload = {"ok": True, "quality": quality, "status": s, "cached": False, **account_fields(q)}
-    payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
-    now = time.time()
-    payload["fetched_at"] = now
-    _cache.update(ts=now, data=payload)
-    return payload
+    def get_data(self, force: bool = False) -> dict:
+        with self.changed:
+            if self.pause:
+                return self.paused_snapshot()
+            if not force and self.cache["data"] and time.time() - self.cache["ts"] < TTL:
+                return self.polling_payload({**self.cache["data"], "cached": True})
+            return self.refresh_data()
 
+    def paused_snapshot(self):
+        cached = self.cache["data"]
+        return self.polling_payload({**cached, "cached": True} if cached else {"ok": False, "cached": False})
 
-def save_credentials(creds, candidates):
-    with _polling_changed:
-        if _pause:
-            write_creds(creds)
-            return paused_snapshot()
+    def refresh_data(self):
+        # The condition lock serializes all upstream traffic, including probes and
+        # credential validation, so no queued refresh can slip past a new pause.
         try:
-            for candidate in candidates:
-                creds["user_agent"] = candidate
-                status, _ = fetch_json("/contribute/status", creds["auth_token"], candidate)
-                if status == 200:
-                    break
-            else:
-                creds["user_agent"] = candidates[0]
+            payload = self.fetch_snapshot()
         except UpstreamRateLimited as error:
-            set_pause(error.limit)
-        write_creds(creds)
-        _cache["ts"] = 0.0
-        return get_data(force=True)
+            self.set_pause(error.limit)
+            return self.paused_snapshot()
+        except (OSError, ValueError, HTTPException, TypeError, AttributeError):
+            payload = {"ok": False, "error": "暂时无法拉取上游数据"}
+        if payload["ok"]:
+            if self.pause:
+                self.set_pause(None)
+        elif self.pause:
+            # A failed early manual probe must not shorten the existing wait.
+            if self.pause.resume_at <= time.time():
+                self.set_pause(RateLimit(time.time() + PROBE_BACKOFF, "retry_backoff"))
+            return self.paused_snapshot()
+        return self.polling_payload(payload)
+
+    def probe_manually(self):
+        observed_generation = self.probe_generation
+        observed_pause = self.pause
+        with self.changed:
+            if observed_pause is not None and observed_pause is self.pause and observed_generation == self.probe_generation:
+                try:
+                    return self.refresh_data()
+                finally:
+                    self.probe_generation += 1
+            if self.pause:
+                return self.paused_snapshot()
+            cached = self.cache["data"]
+            return self.polling_payload({**cached, "cached": True} if cached else {"ok": False, "cached": False})
+
+    def resume_polling_at_deadline(self):
+        with self.changed:
+            while True:
+                if not self.pause:
+                    self.changed.wait()
+                    continue
+                remaining = self.pause.resume_at - time.time()
+                if remaining > 0:
+                    self.changed.wait(min(remaining, 60))
+                    continue
+                self.refresh_data()
+
+    def fetch_snapshot(self) -> dict:
+        creds = read_creds(self.path)
+        if "username" in creds:
+            self.prefix = username_prefix(creds["username"])
+        token = (creds.get("auth_token") or "").strip()
+        ua = creds.get("user_agent") or DEFAULT_UA
+        if not token:
+            return {"ok": False, "need_token": True, "error": "尚未配置登录 Token，请在下方粘贴 auth_token"}
+
+        qs, q = fetch_json("/contribute/quality?limit=20", token, ua)
+        ss, s = fetch_json("/contribute/status", token, ua)
+        if qs == 401 or ss == 401:
+            creds = try_refresh(creds, self.path)
+            if creds:
+                token = creds["auth_token"]
+                qs, q = fetch_json("/contribute/quality?limit=20", token, ua)
+                ss, s = fetch_json("/contribute/status", token, ua)
+        if qs == 401 or ss == 401:
+            return {
+                "ok": False,
+                "need_token": True,
+                "error": "Token 已失效（或 UA 不匹配导致被拒），请在下方粘贴新的 auth_token",
+            }
+        if qs != 200 or ss != 200:
+            return {"ok": False, "error": f"拉取失败: HTTP {qs}/{ss}"}
+
+        if not creds.get("username"):
+            self.identify(s, token, ua)
+        quality = {**q, "recent_all": recent_all(q)} if isinstance(q, dict) else q
+        payload = {"ok": True, "quality": quality, "status": s, "cached": False, **account_fields(q)}
+        payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
+        now = time.time()
+        payload["fetched_at"] = now
+        payload = public_data(payload)
+        self.cache.update(ts=now, data=payload)
+        return payload
+
+    def save_credentials(self, creds, candidates):
+        with self.changed:
+            if self.pause:
+                write_creds(creds, self.path)
+                self.next_profile_check = 0
+                return self.paused_snapshot()
+            try:
+                for candidate in candidates:
+                    creds["user_agent"] = candidate
+                    status, _ = fetch_json("/contribute/status", creds["auth_token"], candidate)
+                    if status == 200:
+                        break
+                else:
+                    creds["user_agent"] = candidates[0]
+            except UpstreamRateLimited as error:
+                self.set_pause(error.limit)
+            write_creds(creds, self.path)
+            self.cache.update(ts=0.0, data=None)
+            self.prefix = None
+            self.next_profile_check = 0
+            return self.get_data(force=True)
+
+
+def load_accounts(directory):
+    monitors = [AccountMonitor(directory)]
+    for slot in sorted((directory / "accounts.d").glob("*")):
+        path = slot / CRED_FILE.name
+        if path.is_file() and not slot.is_symlink() and not path.is_symlink():
+            monitors.append(AccountMonitor(slot))
+            if len(monitors) == MAX_ACCOUNTS:
+                break
+    return monitors
+
+
+def account_summary(data):
+    summary = as_dict(as_dict(data.get("quality")).get("summary"))
+    standing = as_dict(as_dict(data.get("status")).get("standing"))
+    result = {key: data.get(key) for key in (
+        "username_prefix", "ok", "cached", "fetched_at", "polling", "today_cost_usd",
+    )}
+    if data.get("loading"):
+        result["state"] = "loading"
+    elif data.get("ok"):
+        result["state"] = "ready"
+    else:
+        result["state"] = "login" if data.get("need_token") else "unavailable"
+    result["pass_rate_pct"] = summary.get("pass_rate_pct", standing.get("pass_rate"))
+    result["concurrency"] = standing.get("parallel", summary.get("concurrency"))
+    result["suspended"] = standing.get("suspended") is True or summary.get("status") == "suspended"
+    return result
+
+
+def with_accounts(main, others=()):
+    return {**main, "accounts": [account_summary(data) for data in (main, *others)]}
+
+
+accounts = load_accounts(STATE_DIR)
+primary = accounts[0]
+pool = ThreadPoolExecutor(max_workers=MAX_ACCOUNTS)
+
+
+def get_data(force=False):
+    if len(accounts) == 1:
+        return with_accounts(primary.get_data(force))
+    futures = [monitor.schedule(force) for monitor in accounts]
+    wait(futures, timeout=3.5)
+    results = []
+    for monitor, future in zip(accounts, futures):
+        if future.done():
+            results.append(future.result())
+        else:
+            results.append(monitor.polling_payload({"ok": False, "loading": True}))
+    return with_accounts(results[0], results[1:])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -299,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 self._json(415, {"ok": False})
                 return
-            self._json(200, probe_manually())
+            self._json(200, with_accounts(primary.probe_manually()))
         elif self.path == "/api/token":
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -329,7 +436,7 @@ class Handler(BaseHTTPRequestHandler):
             if rt:
                 out_creds["refresh_token"] = rt
             try:
-                self._json(200, save_credentials(out_creds, candidates))
+                self._json(200, with_accounts(primary.save_credentials(out_creds, candidates)))
             except (OSError, ValueError, HTTPException):
                 self._json(502, {"ok": False, "error": "暂时无法保存登录信息或拉取数据"})
         else:
@@ -341,7 +448,7 @@ class Handler(BaseHTTPRequestHandler):
             force = urllib.parse.parse_qs(url.query).get("refresh") == ["1"]
             self._json(200, get_data(force=force))
         elif url.path == "/api/health":
-            self._json(200, polling_payload({"ok": True}))
+            self._json(200, primary.polling_payload({"ok": True}))
         elif url.path in ("/", "/index.html"):
             self._send(200, (BASE / "index.html").read_bytes(), "text/html; charset=utf-8")
         else:
@@ -349,11 +456,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve():
-    global _pause
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ThreadingHTTPServer((HOST, PORT), Handler) as server:
-        _pause = load_pause(PAUSE_FILE)
-        threading.Thread(target=resume_polling_at_deadline, daemon=True).start()
+        for monitor in accounts:
+            threading.Thread(target=monitor.resume_polling_at_deadline, daemon=True).start()
         print(f"Serving Pirten dashboard (standalone HTTP) on http://{HOST}:{PORT}", flush=True)
         server.serve_forever()
 

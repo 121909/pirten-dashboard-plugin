@@ -42,6 +42,67 @@ test('reads only hostdzire quality data and renders no gateway after opening and
   }
 })
 
+test('renders masked accounts, a cold pause and independent recovery using only dashboard reads', async () => {
+  const originalFetch = globalThis.fetch
+  const calls: string[] = []
+  const active = { state: 'active' }
+  const paused = { state: 'paused', reason: 'rate_limited', resume_at: 1800000000, resume_source: 'retry_after' }
+  const first = { ok: false, username_prefix: '山河🌟示例', polling: paused, error: fixtureOnly }
+  const other = {
+    ok: true, username_prefix: 'abc-private', polling: active, pass_rate_pct: 90, concurrency: 3,
+    today_cost_usd: 1.2, username: fixtureOnly, extra: fixtureOnly
+  }
+  let payload: unknown = { ...first, accounts: [first, other] }
+  const host = mockHost()
+  globalThis.fetch = async url => {
+    calls.push(String(url))
+    return Response.json(payload)
+  }
+  const worker = await mountWorker(main, { host })
+  let view: Awaited<ReturnType<typeof mountFrame>> | undefined
+  try {
+    const snapshot = toSnapshot(payload)
+    assert.equal(snapshot?.accounts?.[0].resumeAt, 1800000000000)
+    assert.equal(snapshot?.accounts?.[1].resumeAt, null)
+    assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
+    view = await mountFrame(host)
+    const tree = view.tree()
+    assert.match(tree, /主账号 · 山河🌟…/)
+    assert.match(tree, /账号 2 · abc…/)
+    assert.match(tree, /429 \/ 限流 · 暂停轮询/)
+    assert.match(tree, /下次探测：.*Retry-After/)
+    assert.match(tree, /暂无快照/)
+    assert.match(tree, /轮询正常 · 未限流/)
+    assert.match(tree, /通过率 90% · 并发 3 · 今日 \$1.2000/)
+    assert.ok(!/示例|abc-private|质量通过率|agent2api|网关/.test(tree))
+    payload = { ...apiFixture, accounts: [{ ...first, ok: true, polling: active }, { ...other, cached: true, polling: paused }] }
+    await view.press({ text: '刷新' })
+    assert.match(view.tree(), /上次缓存/)
+    assert.match(view.tree(), /质量通过率/)
+    assert.match(view.tree(), /今日消费/)
+    payload = { ...apiFixture, accounts: [{ ...first, ok: true, polling: active }, other] }
+    await view.press({ text: '刷新' })
+    assert.ok(!/429|下次探测|上次缓存/.test(view.tree()))
+    assert.deepEqual(calls, Array(3).fill(`${DEFAULT_ADDRESS}/api/data`))
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view?.unmount()
+    await worker.deactivate()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('accepts standalone legacy polling without a snapshot and ignores untrusted labels', () => {
+  const snapshot = toSnapshot({ ok: false, username: fixtureOnly, polling: {
+    state: 'paused', reason: 'rate_limited', resume_at: 'bad date', resume_source: fixtureOnly
+  } })
+  assert.equal(snapshot?.accounts?.[0].limited, true)
+  assert.equal(snapshot?.accounts?.[0].resumeAt, null)
+  assert.equal(snapshot?.accounts?.[0].resumeSource, null)
+  assert.equal(snapshot?.accounts?.[0].prefix, null)
+  assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
+})
+
 test('keeps only dashboard fields, sorts reason counts and normalizes timestamps', () => {
   const snapshot = toSnapshot(apiFixture)
   assert.deepEqual(snapshot, snapshotFixture)
