@@ -79,8 +79,8 @@ export async function startLocalServer(
   try {
     while (running && !signal.aborted) {
       try {
-        const response = await fetch(`${probeOrigin}/api/health`, {
-          headers,
+        const response = await fetch(`${probeOrigin}/api/data`, {
+          headers: { ...headers, 'X-Dashboard-Probe': '1' },
           credentials: 'omit',
           redirect: 'error',
           signal: AbortSignal.any([signal, AbortSignal.timeout(400)])

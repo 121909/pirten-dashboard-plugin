@@ -6,30 +6,55 @@ import type { DashboardReply, DashboardSnapshot } from './protocol'
 import { fixtureOnly, snapshotFixture } from './test-fixture'
 
 const autoRefreshSwitch = { type: 'Switch', label: '自动刷新 (30s)' }
-const recentRecords = { type: 'Collapsible', label: '最近记录' }
+const sessions = { type: 'Collapsible', label: '会话操作' }
 const refreshIntervalMs = 30_000
 
-test('shows today’s spending and opens recent records only when requested', async () => {
+test('requires two explicit clicks for the selected session, cancellation never posts, and failures never retry', async () => {
+  const address = 'http://127.0.0.1:8765'
+  const id = 'a'.repeat(32)
+  const recent = [{ ...snapshotFixture.recent[0], deadline: Date.now() + 60_000, actionId: id }]
+  const snapshot = { ...snapshotFixture, localActions: true, recent }
+  const calls: unknown[] = []
+  const view = await mountFrame(mockHost({ storage: { [ADDRESS_KEY]: address }, requests: {
+    'dashboard.read': () => ({ ok: true, snapshot }),
+    'dashboard.retract': input => { calls.push(input); return { ok: false, error: 'failed' } }
+  } }))
+  try {
+    await view.press({ text: '撤回' })
+    assert.ok(view.find({ type: 'Text', text: /计为未通过/ }))
+    await view.press({ text: '取消' })
+    await view.press({ text: '撤回' })
+    assert.deepEqual(calls, [])
+    await view.press({ text: '确认撤回' })
+    assert.ok(view.find({ text: /不会自动重试/ }))
+    await view.press({ text: '刷新' })
+    assert.deepEqual(calls, [{ address, id, confirmed: true }])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('shows today’s spending and session actions, preserving collapse on refresh', async () => {
   let next = snapshotFixture
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
   const view = await mountFrame(host)
   try {
     assert.ok(view.find({ text: '今日消费' }))
     assert.ok(view.find({ text: '$1.2345' }))
-    assert.ok(view.find(recentRecords))
-    assert.match(JSON.stringify(view.tree()), /1 条/)
-    assert.equal(view.find({ text: '采纳 不予采用' }), null)
-    await view.toggle(recentRecords)
-    assert.ok(view.find({ text: '采纳 不予采用' }))
-    await view.toggle(recentRecords)
-    assert.equal(view.find({ text: '采纳 不予采用' }), null)
+    assert.equal(view.find(sessions)?.textContent, '会话操作 · 1 条')
+    assert.ok(view.find({ text: '采用状态：不予采用' }))
+    await view.toggle(sessions)
+    assert.equal(view.find({ text: '采用状态：不予采用' }), null)
 
     next = { ...next, todayCostUsd: null }
     await view.press({ text: '刷新' })
     assert.ok(view.find({ text: '今日消费' }))
     assert.ok(view.find({ text: '—' }))
     const tree = JSON.stringify(view.tree())
-    assert.ok(tree.lastIndexOf('看板地址') > tree.lastIndexOf('最近记录'))
+    assert.ok(tree.lastIndexOf('看板地址') > tree.lastIndexOf('会话操作'))
+    assert.equal(view.find({ text: '采用状态：不予采用' }), null)
+    await view.toggle(sessions)
+    assert.ok(view.find({ text: '采用状态：不予采用' }))
   } finally {
     await view.unmount()
   }
@@ -43,8 +68,7 @@ test('keeps the snapshot and manual error during a failed automatic retry, then 
   try {
     assert.ok(view.find({ type: 'Heading', text: '87.5%' }))
     assert.ok(view.find({ text: '目标 90%' }))
-    await view.toggle(recentRecords)
-    assert.ok(view.find({ text: '采纳 不予采用' }))
+    assert.ok(view.find({ text: '采用状态：不予采用' }))
     assert.ok(view.find({ text: '用户 2 轮 · 助手 3 轮' }))
     assert.ok(view.find({ text: '免考核' }))
 
@@ -88,8 +112,7 @@ test('shows a missing reason only for records that have not passed', async () =>
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
   const view = await mountFrame(host)
   try {
-    await view.toggle(recentRecords)
-    assert.equal(view.findAll({ type: 'Badge', text: '通过' }).length, 3)
+    assert.equal(view.findAll({ type: 'Badge', text: '合格' }).length, 3)
     assert.ok(view.find({ text: '符合质量要求' }))
     assert.equal(view.find({ text: '原因未提供' }), null)
 
@@ -111,7 +134,8 @@ test('shows pending records with a neutral 判定中 badge, turns, reason and hi
       {
         verdict: 'pending', userTurns: 2, assistantTurns: 13,
         reason: '助手回复轮数不足', reasonHint: '当前有效历史助手消息为 13 轮，至少需要 15 轮。',
-        adoption: '冷静期内', judgedAt: null, recordedAt: Date.parse('2026-12-31T08:35:48Z')
+        adoption: '冷静期内', judgedAt: null, recordedAt: Date.parse('2026-12-31T08:35:48Z'),
+        deadline: Date.parse('2027-01-01T08:35:48Z')
       },
       { ...base, verdict: 'pass', reason: null, reasonHint: null, judgedAt: Date.parse('2026-12-31T08:29:01Z'), recordedAt: Date.parse('2026-12-31T08:29:00Z') }
     ]
@@ -119,7 +143,6 @@ test('shows pending records with a neutral 判定中 badge, turns, reason and hi
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
   const view = await mountFrame(host)
   try {
-    await view.toggle(recentRecords)
     const badge = view.find({ type: 'Badge', text: '判定中' })
     assert.ok(badge)
     assert.ok(badge.classList.contains('neutral'))
@@ -127,7 +150,9 @@ test('shows pending records with a neutral 判定中 badge, turns, reason and hi
     assert.equal(view.find({ type: 'Badge', text: '未通过' }), null)
     assert.ok(view.find({ text: '助手回复轮数不足' }))
     assert.ok(view.find({ text: '用户 2 轮 · 助手 13 轮' }))
-    assert.ok(view.find({ text: '采纳 冷静期内' }))
+    assert.ok(view.find({ text: '采用状态：冷静期内' }))
+    const times = badge.closest('article')?.querySelector('.session-times')?.textContent ?? ''
+    assert.match(times, /本步录制：\d.+结算：—冷静期截止：\d/)
     assert.ok(view.find({ text: '当前有效历史助手消息为 13 轮，至少需要 15 轮。' }))
     assert.equal(view.find({ text: '撤回' }), null)
     assert.equal(JSON.stringify(view.tree()).includes('retract_token'), false)
@@ -147,26 +172,26 @@ test('shows covered records as 不计入 with neutral badge, reason and adoption
     recent: [{
       verdict: 'covered', userTurns: 5, assistantTurns: 62,
       reason: '开源许可限制，不予采用', reasonHint: '检测到受许可约束的代码，本次不计入通过率。',
-      adoption: '冷静期内', judgedAt: Date.parse('2026-12-31T05:35:50Z'), recordedAt: Date.parse('2026-12-31T05:35:49Z')
+      adoption: '冷静期内', judgedAt: Date.parse('2026-12-31T05:35:50Z'), recordedAt: Date.parse('2026-12-31T05:35:49Z'), deadline: null
     }]
   }
   const host = mockHost({ requests: { 'dashboard.read': () => ({ ok: true, snapshot: next }) } })
   const view = await mountFrame(host)
   try {
-    await view.toggle(recentRecords)
-    const badge = view.find({ type: 'Badge', text: '不计入' })
+    const badge = view.find({ type: 'Badge', text: '不计入判定条数' })
     assert.ok(badge)
     assert.ok(badge.classList.contains('neutral'))
     assert.equal(view.find({ type: 'Badge', text: '判定未知' }), null)
     assert.ok(view.find({ text: '开源许可限制，不予采用' }))
     assert.ok(view.find({ text: '用户 5 轮 · 助手 62 轮' }))
-    assert.ok(view.find({ text: '采纳 冷静期内' }))
+    assert.ok(view.find({ text: '采用状态：冷静期内' }))
+    assert.match(view.tree(), /不计入原因：/)
     assert.ok(view.find({ text: '检测到受许可约束的代码，本次不计入通过率。' }))
 
     next = { ...next, recent: [{ ...next.recent[0], verdict: 'unknown', reason: null }] }
     await view.press({ text: '刷新' })
     assert.ok(view.find({ type: 'Badge', text: '判定未知' }))
-    assert.equal(view.find({ type: 'Badge', text: '不计入' }), null)
+    assert.equal(view.find({ type: 'Badge', text: '不计入判定条数' }), null)
   } finally {
     await view.unmount()
   }

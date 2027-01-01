@@ -1,5 +1,5 @@
 export type RecentRecord = {
-  verdict: 'pass' | 'fail' | 'covered' | 'pending' | 'unknown'
+  verdict: 'pass' | 'fail' | 'covered' | 'pending' | 'retracted' | 'unknown'
   userTurns: number | null
   assistantTurns: number | null
   reason: string | null
@@ -7,6 +7,8 @@ export type RecentRecord = {
   adoption: string | null
   judgedAt: number | null
   recordedAt: number | null
+  deadline: number | null
+  actionId?: string
 }
 
 export type AccountStatus = {
@@ -24,6 +26,7 @@ export type AccountStatus = {
 }
 
 export type DashboardSnapshot = {
+  localActions?: boolean
   accounts?: AccountStatus[]
   fetchedAt: number | null
   cached: boolean | null
@@ -54,9 +57,12 @@ export type TokenReply =
   | { ok: true; tokenConfigured: true }
   | { ok: false; error: DashboardError | 'remote' | 'invalid_token' | 'address_changed' }
 
+export type RetractReply = { ok: true } | { ok: false; error: 'denied' | 'expired' | 'limited' | 'failed' }
+
 declare module 'orca' {
   interface PluginRequests {
     'dashboard.read': { output: DashboardReply }
+    'dashboard.retract': { input: { address: string; id: string; confirmed: true }; output: RetractReply }
     'dashboard.saveToken': { input: { address: string; token: string }; output: TokenReply }
   }
 }

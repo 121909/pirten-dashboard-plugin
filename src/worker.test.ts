@@ -8,6 +8,44 @@ import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS } from './address'
 import { openCredentials } from './credentials'
 import { toSnapshot } from './dashboard'
 import { apiFixture, fixtureOnly, snapshotFixture } from './test-fixture'
+
+test('worker refuses remote, stale and repeated operations; posts only an opaque local id to data', async () => {
+  const original = globalThis.fetch
+  const id = 'a'.repeat(32)
+  const record = { action_id: id, verdict: 'pass', deadline: Date.now() + 60_000, retract_token: fixtureOnly }
+  const quality = { ...apiFixture.quality, retractable: [record] }
+  try {
+    for (const address of [DEFAULT_ADDRESS, 'http://127.0.0.1:8765', 'http://[::1]:8765']) {
+      const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: address } }) })
+      const posts: string[] = []
+      globalThis.fetch = async (url, init) => {
+        assert.equal(String(url), `${address}/api/data`)
+        if (init?.method === 'POST') {
+          posts.push(String(init.body))
+          assert.equal(init.redirect, 'error')
+          return Response.json({ ok: true, retracted: true, private: fixtureOnly })
+        }
+        return Response.json({ ...apiFixture, retraction_local: true, quality })
+      }
+      try {
+        const input = { address, id, confirmed: true } as const
+        const read = await worker.request('dashboard.read')
+        assert.equal(JSON.stringify(read).includes(fixtureOnly), false)
+        const local = address !== DEFAULT_ADDRESS && process.platform !== 'win32'
+        assert.equal(JSON.stringify(read).includes(id), local)
+        const reply = await worker.request('dashboard.retract', input)
+        assert.deepEqual(reply, local ? { ok: true } : { ok: false, error: 'denied' })
+        assert.equal((await worker.request('dashboard.retract', input)).ok, false)
+        assert.deepEqual(posts.map(value => JSON.parse(value)), local ? [{ action: 'retract', id, confirmed: true }] : [])
+        assert.deepEqual(worker.logs, [])
+      } finally {
+        await worker.deactivate()
+      }
+    }
+  } finally {
+    globalThis.fetch = original
+  }
+})
 import { mountFrame } from './test-panel'
 import * as main from './worker'
 
@@ -140,10 +178,27 @@ test('preserves zero values and accepts quality standing when summary is absent'
     reasonHint: null,
     adoption: null,
     judgedAt: null,
-    recordedAt: null
+    recordedAt: null,
+    deadline: null
   }])
   assert.equal(toSnapshot({ ok: false, quality: apiFixture.quality }), null)
   assert.equal(toSnapshot({ ok: true }), null)
+})
+
+test('uses the complete ordered session list, including excluded steps and an empty list', () => {
+  const session = {
+    verdict: 'excluded', user_turns: 2, assistant_turns: 0, adoption: '不予采用',
+    reason_label: '本步模型未思考', all_reasons: [{ label: '本步模型未思考' }, { label: '客户端自动请求' }],
+    recorded_at: '2026-12-31T08:35:48Z', judged_at: '2026-12-31T08:35:49Z',
+    deadline: '2027-01-01T08:35:48Z', retract_token: fixtureOnly
+  }
+  const quality = { ...apiFixture.quality, recent_all: apiFixture.quality.recent, retractable: [session, { verdict: 'pending' }] }
+  const snapshot = toSnapshot({ ...apiFixture, quality })
+  assert.deepEqual(snapshot?.recent.map(entry => entry.verdict), ['covered', 'pending'])
+  assert.equal(snapshot?.recent[0].reason, '本步模型未思考、客户端自动请求')
+  assert.equal(snapshot?.recent[0].deadline, Date.parse(session.deadline))
+  assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
+  assert.deepEqual(toSnapshot({ ...apiFixture, quality: { ...quality, retractable: [] } })?.recent, [])
 })
 
 test('prefers recent_all with pending records in order and falls back to recent', () => {
@@ -178,7 +233,7 @@ test('prefers recent_all with pending records in order and falls back to recent'
   assert.deepEqual(snapshot?.recent[1], {
     verdict: 'pending', userTurns: 2, assistantTurns: 13,
     reason: '助手回复轮数不足', reasonHint: '当前有效历史助手消息为 13 轮，至少需要 15 轮。',
-    adoption: '冷静期内', judgedAt: null, recordedAt: Date.parse('2026-12-31T08:35:48Z')
+    adoption: '冷静期内', judgedAt: null, recordedAt: Date.parse('2026-12-31T08:35:48Z'), deadline: null
   })
   assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
 
@@ -214,7 +269,7 @@ test('maps covered verdict to covered while keeping truly unknown verdicts as un
   assert.deepEqual(snapshot?.recent[0], {
     verdict: 'covered', userTurns: 5, assistantTurns: 62,
     reason: '开源许可限制，不予采用', reasonHint: '检测到受许可约束的代码，本次不计入通过率。',
-    adoption: '冷静期内', judgedAt: Date.parse('2026-12-31T05:35:50Z'), recordedAt: Date.parse('2026-12-31T05:35:49Z')
+    adoption: '冷静期内', judgedAt: Date.parse('2026-12-31T05:35:50Z'), recordedAt: Date.parse('2026-12-31T05:35:49Z'), deadline: null
   })
   assert.equal(snapshot?.recent[1].verdict, 'unknown')
   assert.equal(JSON.stringify(snapshot).includes('example-token'), false)
@@ -279,9 +334,9 @@ test('distinguishes missing and expired tokens and returns only a boolean after 
   try {
     globalThis.fetch = async (url, init) => {
       if (init?.method === 'POST') {
-        assert.equal(String(url), `http://127.0.0.1:8765/api/token`)
+        assert.equal(String(url), `http://127.0.0.1:8765/api/data`)
         assert.equal(init?.redirect, 'error')
-        assert.deepEqual(JSON.parse(String(init?.body)), { token })
+        assert.deepEqual(JSON.parse(String(init?.body)), { action: 'save', token })
         return Response.json(apiFixture)
       }
       return Response.json(data)
@@ -408,11 +463,10 @@ test('uses a configured non-loopback IPv4 origin and restarts its owned server w
   const dataOrigins: string[] = []
   globalThis.fetch = async (url, init) => {
     const response = await originalFetch(url, init)
-    if (String(url).endsWith('/api/data')) dataOrigins.push(new URL(String(url)).origin)
-    if (String(url).endsWith('/api/health')) {
+    if (new Headers(init?.headers).has('X-Dashboard-Probe')) {
       const body = await response.clone().json() as { pid?: number }
       if (typeof body.pid === 'number') healthPids.push(body.pid)
-    }
+    } else if (String(url).endsWith('/api/data')) dataOrigins.push(new URL(String(url)).origin)
     return response
   }
   let view: Awaited<ReturnType<typeof mountFrame>> | undefined

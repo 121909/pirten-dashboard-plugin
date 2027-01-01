@@ -27,8 +27,7 @@ export const apiFixture = {
       judged_at: '2026-01-20T14:00:00Z',
       recorded_at: '2026-01-20T13:55:00Z',
       retract_token: fixtureOnly
-    }],
-    retractable: [{ retract_token: fixtureOnly }]
+    }]
   },
   status: {
     standing: { pending: 3, parallel: 2, parallel_min: 1, parallel_max: 5, suspended: false },
@@ -64,6 +63,7 @@ export const snapshotFixture: DashboardSnapshot = {
     reasonHint: '助手回复轮数需达到 15 轮',
     adoption: '不予采用',
     judgedAt: Date.parse('2026-01-20T14:00:00Z'),
-    recordedAt: Date.parse('2026-01-20T13:55:00Z')
+    recordedAt: Date.parse('2026-01-20T13:55:00Z'),
+    deadline: null
   }]
 }

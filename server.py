@@ -7,6 +7,7 @@ Uses the site's JWT (bound to the User-Agent it was issued to) to call
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -22,8 +23,9 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 # The production supervisor starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE / "server"))
-from account import account_fields, as_dict, fetch_today_cost, recent_all
+from account import account_fields, as_dict, fetch_today_cost, public_data, recent_all
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
+from retraction import Retractions, local_request, read_action, retract_response
 
 HOST = os.environ.get("DASH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DASH_PORT", "8765"))
@@ -83,8 +85,8 @@ def read_upstream(req, timeout) -> tuple[int, dict]:
         return status, payload if isinstance(payload, dict) else {}
 
 
-def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict]:
-    req = urllib.request.Request(
+def upstream_request(path, token, ua):
+    return urllib.request.Request(
         ORIGIN + path,
         headers={
             "Authorization": f"Bearer {token}",
@@ -94,7 +96,10 @@ def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict
             "Referer": f"{ORIGIN}/quality",
         },
     )
-    return read_upstream(req, timeout)
+
+
+def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict]:
+    return read_upstream(upstream_request(path, token, ua), timeout)
 
 
 def try_refresh(creds: dict, path: Path) -> dict | None:
@@ -138,22 +143,6 @@ def username_prefix(value):
     return name[:3] if len(name) > 3 else name[:-1] or None
 
 
-def public_data(value):
-    if isinstance(value, list):
-        return [public_data(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    result = {}
-    for key, item in value.items():
-        field = key.lower().replace("_", "").replace("-", "")
-        if field in ("user", "username", "email", "profile", "credentials", "authorization"):
-            continue
-        if any(part in field for part in ("token", "cookie", "password", "secret", "apikey")):
-            continue
-        result[key] = public_data(item)
-    return result
-
-
 class AccountMonitor:
     def __init__(self, directory):
         self.path = directory / CRED_FILE.name
@@ -162,6 +151,7 @@ class AccountMonitor:
         self.changed = threading.Condition()
         self.probe_generation = 0
         self.cache = {"ts": 0.0, "data": None}
+        self.actions = Retractions()
         self.prefix = None
         if self.pause:
             try:
@@ -196,6 +186,8 @@ class AccountMonitor:
     def set_pause(self, pause):
         previous = self.pause
         self.pause = pause
+        if pause:
+            self.actions.clear()
         save_pause(self.pause_path, pause)
         self.changed.notify_all()
         if pause and pause.source != "retry_backoff":
@@ -238,9 +230,10 @@ class AccountMonitor:
             return self.paused_snapshot()
         except (OSError, ValueError, HTTPException, TypeError, AttributeError):
             payload = {"ok": False, "error": "暂时无法拉取上游数据"}
-        if payload["ok"]:
-            if self.pause:
-                self.set_pause(None)
+        if not payload["ok"]:
+            self.actions.clear()
+        if payload["ok"] and self.pause:
+            self.set_pause(None)
         elif self.pause:
             # A failed early manual probe must not shorten the existing wait.
             if self.pause.resume_at <= time.time():
@@ -308,11 +301,14 @@ class AccountMonitor:
         now = time.time()
         payload["fetched_at"] = now
         payload = public_data(payload)
+        if self is primary:
+            self.actions.update(q, payload["quality"], creds)
         self.cache.update(ts=now, data=payload)
         return payload
 
     def save_credentials(self, creds, candidates):
         with self.changed:
+            self.actions.clear()
             if self.pause:
                 write_creds(creds, self.path)
                 self.next_profile_check = 0
@@ -395,6 +391,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
@@ -402,20 +399,41 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
     def do_POST(self):
+        data = None
+        if self.path == "/api/data":
+            try:
+                data = read_action(self)
+            except (ValueError, RecursionError):
+                self._json(400, {"ok": False})
+                return
+            if data == {"action": "retry"}:
+                self._json(200, with_accounts(primary.probe_manually()))
+                return
+            if not local_request(self):
+                self._json(403, {"ok": False})
+                return
+            if data.get("action") != "save":
+                with primary.changed:
+                    if primary.pause:
+                        self._json(429, {"ok": False})
+                        return
+                    retract_response(self, primary.actions, data, lambda: read_creds(primary.path),
+                                     upstream_request, DEFAULT_UA, primary.cache, primary.set_pause)
+                return
         if self.path == "/api/polling/retry":
             if self.headers.get_content_type() != "application/json":
                 self._json(415, {"ok": False})
                 return
             self._json(200, with_accounts(primary.probe_manually()))
-        elif self.path == "/api/token":
+        elif self.path in ("/api/token", "/api/data"):
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-                if not 0 < length <= 64 * 1024:
-                    raise ValueError("invalid length")
-                data = json.loads(self.rfile.read(length))
-                if not isinstance(data, dict):
-                    raise ValueError("invalid JSON object")
-            except ValueError:
+                if data is None:
+                    data = read_action(self)
+                if not all(isinstance(data.get(key, ""), str) for key in ("token", "ua", "refresh_token", "rt")):
+                    raise ValueError
+                if not data.get("token", "").strip():
+                    raise ValueError
+            except (ValueError, RecursionError):
                 self._json(400, {"ok": False, "error": "invalid json"})
                 return
             tok = (data.get("token") or "").strip()
@@ -446,7 +464,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/api/data":
             force = urllib.parse.parse_qs(url.query).get("refresh") == ["1"]
-            self._json(200, get_data(force=force))
+            payload = get_data(force=force)
+            if local_request(self) and payload.get("ok"):
+                with primary.changed:
+                    payload = primary.actions.view(payload, not primary.pause)
+            self._json(200, payload)
         elif url.path == "/api/health":
             self._json(200, primary.polling_payload({"ok": True}))
         elif url.path in ("/", "/index.html"):
@@ -455,9 +477,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
 
 
+class DashboardServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6 if HOST == "::1" else socket.AF_INET
+
+
 def serve():
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+    with DashboardServer((HOST, PORT), Handler) as server:
         for monitor in accounts:
             threading.Thread(target=monitor.resume_polling_at_deadline, daemon=True).start()
         print(f"Serving Pirten dashboard (standalone HTTP) on http://{HOST}:{PORT}", flush=True)

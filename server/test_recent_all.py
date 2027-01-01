@@ -107,10 +107,8 @@ class ServerPayloadTests(unittest.TestCase):
             ])
             # Legacy field stays exactly what upstream returned for check-quality.sh.
             self.assertEqual([r["verdict"] for r in quality["recent"]], ["pass", "pass"])
-            if module is root_server:
-                self.assertNotIn("retract_token", str(payload))
-            else:
-                self.assertEqual(quality["recent"][0]["retract_token"], "example-pass-secret")
+            self.assertNotIn("retract_token", str(payload))
+            self.assertEqual([row["verdict"] for row in quality["retractable"]], ["pass", "pending", "pass"])
 
 
 if __name__ == "__main__":

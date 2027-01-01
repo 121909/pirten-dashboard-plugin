@@ -8,6 +8,7 @@ Uses the site's JWT (bound to the User-Agent it was issued to) to call
 import hmac
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -20,7 +21,9 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 # The plugin starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE))
-from account import account_fields, fetch_today_cost, recent_all
+from account import account_fields, fetch_today_cost, public_data, recent_all
+from polling_pause import UpstreamRateLimited, rate_limit
+from retraction import Retractions, local_request, read_action, retract_response
 
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
 HOST = (os.environ.get("DASH_HOST") or "127.0.0.1") if WORKER_KEY else os.environ.get("DASH_HOST", "127.0.0.1")
@@ -35,6 +38,15 @@ DEFAULT_UA = (
 _managed_creds = json.loads(os.environ.pop("DASH_CREDENTIALS", "null")) if WORKER_KEY else None
 _managed_creds_changed = False
 _request_lock = threading.Lock()
+_actions = Retractions()
+_pause = None
+
+
+def set_pause(limit):
+    global _pause
+    _pause = limit
+    if limit:
+        _actions.clear()
 
 
 def read_creds() -> dict:
@@ -58,8 +70,8 @@ def write_creds(creds: dict) -> None:
     os.chmod(CRED_FILE, 0o600)
 
 
-def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict]:
-    req = urllib.request.Request(
+def upstream_request(path, token, ua):
+    return urllib.request.Request(
         ORIGIN + path,
         headers={
             "Authorization": f"Bearer {token}",
@@ -69,15 +81,24 @@ def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict
             "Referer": f"{ORIGIN}/quality",
         },
     )
+
+
+def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict]:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "ignore")
+        response = urllib.request.urlopen(upstream_request(path, token, ua), timeout=timeout)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
         try:
-            return e.code, json.loads(body)
-        except Exception:
-            return e.code, {"raw": body[:300]}
+            payload = json.loads(response.read())
+        except ValueError:
+            payload = {}
+        limit = rate_limit(response.code, payload, response.headers, time.time())
+        if limit:
+            raise UpstreamRateLimited(limit)
+        if not isinstance(payload, dict):
+            raise ValueError
+        return response.code, payload
 
 
 def try_refresh(creds: dict) -> dict | None:
@@ -115,6 +136,25 @@ TTL = 20
 
 
 def get_data(force: bool = False) -> dict:
+    if not _pause or time.time() >= _pause.resume_at:
+        try:
+            result = fetch_snapshot(force or _pause is not None)
+            if not result["ok"]:
+                _actions.clear()
+            if _pause:
+                set_pause(None)
+            return result
+        except UpstreamRateLimited as error:
+            set_pause(error.limit)
+        except (OSError, ValueError):
+            _actions.clear()
+            raise
+    return {**(_cache["data"] or {"ok": False}), "cached": bool(_cache["data"]), "polling": {
+        "state": "paused", "reason": "rate_limited", "resume_at": _pause.resume_at, "resume_source": _pause.source,
+    }}
+
+
+def fetch_snapshot(force: bool) -> dict:
     now = time.time()
     if not force and _cache["data"] and now - _cache["ts"] < TTL:
         return {**_cache["data"], "cached": True}
@@ -140,12 +180,13 @@ def get_data(force: bool = False) -> dict:
             "error": "Token 已失效（或 UA 不匹配导致被拒），请在下方粘贴新的 auth_token",
         }
     if qs != 200 or ss != 200:
-        msg = (q.get("message") or q.get("error") or f"HTTP {qs}/{ss}")
-        return {"ok": False, "error": f"拉取失败: {msg}"}
+        return {"ok": False, "error": f"拉取失败: HTTP {qs}/{ss}"}
 
     quality = {**q, "recent_all": recent_all(q)} if isinstance(q, dict) else q
     payload = {"ok": True, "quality": quality, "status": s, "fetched_at": now, "cached": False, **account_fields(q)}
     payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
+    payload = public_data(payload)
+    _actions.update(q, payload["quality"], creds)
     _cache.update(ts=now, data=payload)
     return payload
 
@@ -178,11 +219,14 @@ def save_token(token: str, ua: str, refresh: str) -> dict:
     if refresh:
         creds["refresh_token"] = refresh
     write_creds(creds)
+    _actions.clear()
     _cache.update(ts=0.0, data=None)
     return {"ok": True} if WORKER_KEY else get_data(force=True)
 
 
 class DashboardServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6 if HOST == "::1" else socket.AF_INET
+
     def server_bind(self):
         # BaseHTTPRequestHandler.server_bind calls socket.getfqdn(), which blocks ~10s
         # on Windows with EasyTier / mihomo DNS; the JSON API never uses server_name.
@@ -216,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
         return payload
 
     def do_POST(self):
-        if self.path != "/api/token":
+        if self.path not in ("/api/token", "/api/data"):
             self._json(404, {"ok": False})
             return
         if WORKER_KEY and not self._is_worker():
@@ -226,16 +270,32 @@ class Handler(BaseHTTPRequestHandler):
             self._json(415, {"ok": False})
             return
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if not 0 < length <= 64 * 1024:
-                raise ValueError("invalid body length")
-            token, ua, refresh = parse_token(json.loads(self.rfile.read(length)))
-        except (AttributeError, ValueError):
+            data = read_action(self)
+            if self.path == "/api/data" and data.get("action") != "save":
+                if not local_request(self):
+                    self._json(403, {"ok": False})
+                    return
+                with _request_lock:
+                    if _pause:
+                        self._json(429, {"ok": False})
+                        return
+                    retract_response(self, _actions, data, read_creds, upstream_request, DEFAULT_UA, _cache, set_pause)
+                return
+            token, ua, refresh = parse_token(data)
+        except (AttributeError, ValueError, RecursionError):
             self._json(400, {"ok": False})
             return
         try:
             with _request_lock:
-                payload = self._include_credentials(save_token(token, ua, refresh))
+                if _pause and time.time() < _pause.resume_at:
+                    self._json(429, {"ok": False})
+                    return
+                try:
+                    payload = self._include_credentials(save_token(token, ua, refresh))
+                except UpstreamRateLimited as error:
+                    set_pause(error.limit)
+                    self._json(429, {"ok": False})
+                    return
         except (OSError, ValueError):
             self._json(502, {"ok": False})
             return
@@ -243,13 +303,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
-        if url.path == "/api/health" and self._is_worker():
+        if self._is_worker() and url.path in ("/api/health", "/api/data") and (
+            url.path == "/api/health" or self.headers.get("X-Dashboard-Probe") == "1"
+        ):
             self._json(200, {"pid": os.getpid()})
         elif url.path == "/api/data":
             try:
                 with _request_lock:
                     force = urllib.parse.parse_qs(url.query).get("refresh") == ["1"]
-                    payload = self._include_credentials(get_data(force=force))
+                    local = local_request(self) and (not WORKER_KEY or self._is_worker())
+                    payload = self._include_credentials(_actions.view(get_data(force=force), local))
             except (OSError, ValueError):
                 self._json(502, {"ok": False})
                 return

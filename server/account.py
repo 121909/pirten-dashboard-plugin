@@ -152,6 +152,24 @@ def account_tier(value):
     }
 
 
+def public_data(value):
+    if isinstance(value, list):
+        return [public_data(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        field = key.lower().replace("_", "").replace("-", "")
+        if field in ("actionid", "retractionlocal"):
+            continue
+        if field in ("user", "username", "email", "profile", "credentials", "authorization"):
+            continue
+        if any(part in field for part in ("token", "cookie", "password", "secret", "apikey")):
+            continue
+        result[key] = public_data(item)
+    return result
+
+
 def _recorded_timestamp(item):
     value = item.get("recorded_at")
     if not isinstance(value, str) or not value:

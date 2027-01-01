@@ -5,7 +5,7 @@ import {
 import { openCredentials } from './credentials'
 import { object, toSnapshot } from './dashboard'
 import { startLocalServer, type LocalServer } from './local-server'
-import type { DashboardReply, TokenReply } from './protocol'
+import type { DashboardReply, RetractReply, TokenReply } from './protocol'
 
 type Address = NonNullable<ReturnType<typeof parseAddress>>
 type ServiceReply =
@@ -20,16 +20,22 @@ function needsToken(body: unknown): boolean {
     || (data?.ok === false && typeof data.error === 'string' && TOKEN_ERROR.test(data.error))
 }
 
+function loopback(origin: string): boolean {
+  const url = new URL(origin)
+  return process.platform !== 'win32' && url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname)
+}
+
 async function requestService(
-  origin: string, signal: AbortSignal, server?: LocalServer, token?: string
+  origin: string, signal: AbortSignal, server?: LocalServer,
+  action?: { action: 'save'; token: string } | { action: 'retract'; id: string; confirmed: true }
 ): Promise<ServiceReply> {
   let response: Response
   try {
-    const timeout = token !== undefined ? 110_000 : server ? 85_000 : 5_000
-    response = await fetch(`${origin}/api/${token === undefined ? 'data' : 'token'}`, {
-      method: token === undefined ? 'GET' : 'POST',
-      headers: token === undefined ? server?.headers : { ...server?.headers, 'Content-Type': 'application/json' },
-      body: token === undefined ? undefined : JSON.stringify({ token }),
+    const timeout = action?.action === 'retract' ? 20_000 : action ? 110_000 : server ? 85_000 : 5_000
+    response = await fetch(`${origin}/api/data`, {
+      method: action ? 'POST' : 'GET',
+      headers: action ? { ...server?.headers, 'Content-Type': 'application/json' } : server?.headers,
+      body: action ? JSON.stringify(action) : undefined,
       credentials: 'omit',
       redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)])
@@ -58,6 +64,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let credentials: Awaited<ReturnType<typeof openCredentials>> | undefined
   let pending = Promise.resolve()
   let inFlight: Promise<DashboardReply> | undefined
+  const actions = new Map<string, number>()
+  let actionOrigin: string | undefined
 
   function run<T>(action: () => Promise<T>): Promise<T> {
     const result = pending.then(action)
@@ -96,11 +104,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function readDashboard(): Promise<DashboardReply> {
+    actions.clear()
     try {
-      const reply = await connect((await getConfig()).address)
+      const { address } = await getConfig()
+      const reply = await connect(address)
       if (!reply.ok) return { ok: false, error: reply.error }
       if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
-      const snapshot = toSnapshot(reply.body)
+      actionOrigin = owned?.origin ?? address.origin
+      const snapshot = toSnapshot(reply.body, actionOrigin === address.origin && loopback(actionOrigin))
+      for (const entry of snapshot?.recent ?? []) {
+        if (entry.actionId && entry.deadline) actions.set(entry.actionId, entry.deadline)
+      }
       if (!snapshot?.accounts && needsToken(reply.body)) return { ok: false, error: 'need_token' }
       return snapshot ? { ok: true, snapshot } : { ok: false, error: 'invalid' }
     } catch {
@@ -122,7 +136,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!discovered.ok) return { ok: false, error: discovered.error }
         if (!needsToken(discovered.body) && !toSnapshot(discovered.body)) return { ok: false, error: 'invalid' }
       }
-      const reply = await requestService(owned?.origin ?? config.address.origin, lifetime.signal, owned, input.token.trim())
+      actions.clear()
+      const reply = await requestService(owned?.origin ?? config.address.origin, lifetime.signal, owned,
+        { action: 'save', token: input.token.trim() })
       if (!reply.ok) return { ok: false, error: reply.status === 400 ? 'invalid_token' : reply.error }
       if (owned) await credentials?.save(object(reply.body)?.worker_credentials)
       if (needsToken(reply.body)) return { ok: false, error: 'need_token' }
@@ -139,6 +155,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return inFlight
   })
   orca.panels.handle('dashboard.saveToken', input => run(() => saveToken(input)))
+  orca.panels.handle('dashboard.retract', input => run(async (): Promise<RetractReply> => {
+    const { address, bindHost } = await getConfig()
+    if (!loopback(address.origin) || input?.confirmed !== true || input.address !== address.origin
+      || actionOrigin !== address.origin || (owned && (!owned.running() || owned.bindHost !== bindHost))) {
+      return { ok: false, error: 'denied' }
+    }
+    const deadline = actions.get(input.id)
+    if (!deadline || deadline <= Date.now()) return { ok: false, error: 'expired' }
+    actions.clear()
+    const reply = await requestService(address.origin, lifetime.signal, owned,
+      { action: 'retract', id: input.id, confirmed: true })
+    if (reply.ok && object(reply.body)?.retracted === true && object(reply.body)?.ok === true) return { ok: true }
+    const status = reply.ok ? undefined : reply.status
+    return { ok: false, error: status === 429 ? 'limited' : status === 403 ? 'denied'
+      : status === 409 || status === 410 ? 'expired' : 'failed' }
+  }))
   shutdown = async () => {
     lifetime.abort()
     await owned?.stop()

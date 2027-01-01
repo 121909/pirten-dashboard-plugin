@@ -36,14 +36,10 @@
   h2 { font-size: 14px; margin: 0 0 10px; }
   summary { cursor: pointer; font-weight: 700; }
   .bar-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-  .dot { width: 11px; height: 11px; border-radius: 3px; flex: none; }
-  .dot.p { background: var(--green); } .dot.f { background: var(--red); } .dot.c { background: var(--amber); }
-  .strip { display: flex; flex-wrap: wrap; gap: 5px; margin: 10px 0 6px; }
-  .strip .dot { width: 24px; height: 28px; font-size: 11px; color: #fff; display: flex; align-items: center; justify-content: center; cursor: default; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th { text-align: left; color: var(--muted); font-weight: 500; padding: 8px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
-  td { padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  tr:hover td { background: rgba(127,127,127,.06); }
+  .session { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; overflow-wrap: anywhere; }
+  .session-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
+  .session-times { margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .session p { margin: 4px 0; }
   .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
   .tag.p { background: rgba(34,197,94,.14); color: var(--green); }
   .tag.f { background: rgba(239,68,68,.14); color: var(--red); }
@@ -90,14 +86,11 @@
 
 
 <div class="cols">
-  <details class="card" id="recentRecords">
-    <summary>最近记录 <span class="muted" id="recentRate"></span></summary>
-    <div class="strip" id="strip"></div>
-    <div class="muted">左 → 右 = 最新 → 较早（绿=通过，红=未通过，灰=判定中/不计入，琥珀=特殊；悬停查看判定提示）</div>
-    <table style="margin-top:12px">
-      <thead><tr><th>时间</th><th>结果</th><th>轮数（用户/助手）</th><th>原因 / 采纳状态</th></tr></thead>
-      <tbody id="rows"></tbody>
-    </table>
+  <details class="card" id="sessions" open>
+    <summary>会话操作 <span class="muted" id="sessionCount"></span></summary>
+    <p class="muted" id="actionHint"></p>
+    <div id="actionStatus" role="status"></div>
+    <div id="sessionList"></div>
   </details>
 
   <div class="card">
@@ -119,28 +112,79 @@ function fmtTime(iso) {
   const p = n => String(n).padStart(2, '0');
   return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
-function verdictBadge(r) {
-  const v = r.verdict || "";
-  if (v === 'pass') {
-    const noCredit = /ineligible|not eligible|不计/i.test(r.adoption || '') || /ineligible/i.test(r.adoption_label || '');
-    return noCredit ? '<span class="tag n">通过·不计</span>' : '<span class="tag p">通过</span>';
-  }
-  if (v === 'fail') return '<span class="tag f">未通过</span>';
-  if (v === 'pending') return '<span class="tag n">判定中</span>';
-  if (v === 'covered' || v === 'excluded' || (r.pre_retract_status && r.pre_retract_status !== 'pass')) return '<span class="tag n">不计入</span>';
-  return `<span class="tag n">${esc(v || '未知')}</span>`;
-}
-function stripDot(r) {
-  const v = r.verdict || '';
-  const cls = v === 'pass' ? 'p' : (v === 'fail' ? 'f' : (v === 'pending' || v === 'covered' || v === 'excluded' ? 'n' : 'c'));
-  const bg = cls === 'p' ? 'var(--green)' : cls === 'f' ? 'var(--red)' : cls === 'n' ? 'var(--muted)' : 'var(--amber)';
-  const mark = cls === 'p' ? '✓' : cls === 'f' ? '✕' : v === 'pending' ? '…' : cls === 'n' ? '—' : '·';
-  const state = v === 'pending' ? '判定中 · ' : cls === 'n' ? '不计入 · ' : '';
-  const title = `${fmtTime(r.recorded_at)} | ${state}用户 ${r.user_turns ?? '-'} 轮 · 助手 ${r.assistant_turns ?? '-'} 轮 | ${r.reason_label || ''} ${r.adoption || ''} ${r.reason_hint || ''}`.trim();
-  return `<span class="dot ${cls}" title="${esc(title)}" style="background:${bg}">${mark}</span>`;
+function sessionCard(record, enabled) {
+  const verdict = record.verdict ?? record.pre_retract_status;
+  const covered = verdict === 'covered' || verdict === 'excluded';
+  const [label, tone] = verdict === 'pass' ? ['合格', 'p'] : verdict === 'fail' ? ['未通过', 'f']
+    : verdict === 'pending' ? ['判定中', 'c'] : covered ? ['不计入判定条数', 'n']
+    : verdict === 'retracted' ? ['已撤回', 'n'] : ['判定未知', 'n'];
+  const reasons = Array.isArray(record.all_reasons) ? record.all_reasons : [];
+  const labels = [record.reason_label, ...reasons.map(item => typeof item === 'string' ? item : item?.label)];
+  const hints = [record.reason_hint, ...reasons.map(item => item?.hint)];
+  const reason = [...new Set(labels.filter(Boolean))].join('、') || record.reason_code;
+  const hint = [...new Set(hints.filter(Boolean))].join(' ');
+  const time = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
+  return `<article class="session">
+    <div class="session-row"><span class="tag ${tone}">${label}</span>
+      <span>用户 ${esc(record.user_turns ?? '—')} 轮 · 助手 ${esc(record.assistant_turns ?? '—')} 轮</span>
+      <span>采用状态：${esc(record.adoption || record.adoption_label || '未知')}</span>
+    </div>
+    ${reason ? `<p>${covered ? '不计入原因：' : ''}${esc(reason)}</p>` : ''}
+    ${hint ? `<div class="muted">${esc(hint)}</div>` : ''}
+    <div class="session-row session-times muted"><span>本步录制：${time(record.recorded_at)}</span>
+      <span>结算：${time(record.judged_at)}</span><span>冷静期截止：${time(record.deadline)}</span></div>
+    ${enabled && /^[a-f0-9]{32}$/.test(record.action_id) && Date.parse(record.deadline) > Date.now()
+      ? `<div class="retract"><button>撤回</button><div hidden>
+         <p class="warn">确认撤回这条会话？此操作不可恢复，已通过或判定中的会话会计为未通过。</p>
+         <button>取消</button> <button>确认撤回</button></div></div>` : ''}
+  </article>`;
 }
 
 let inFlight = false;
+function postData(body) {
+  return fetch('/api/data', { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+function bindRetraction(card, entry) {
+  const area = card.querySelector('.retract');
+  if (!area) return;
+  const [start, cancel, confirm] = area.querySelectorAll('button');
+  const prompt = area.querySelector('div');
+  start.onclick = () => {
+    if (inFlight) return;
+    start.hidden = true;
+    prompt.hidden = false;
+  };
+  cancel.onclick = () => { prompt.hidden = true; start.hidden = false; };
+  confirm.onclick = async () => {
+    if (inFlight || prompt.hidden || !area.isConnected) return;
+    const status = $('actionStatus');
+    $('sessionList').querySelectorAll('.retract').forEach(item => item.remove());
+    if (!(Date.parse(entry.deadline) > Date.now())) {
+      status.textContent = '已超过冷静期，请刷新。';
+      return;
+    }
+    inFlight = true;
+    $('refresh').disabled = true;
+    status.textContent = '正在撤回…';
+    let refresh = false;
+    const failure = '撤回未确认，请刷新核对，不会自动重试。';
+    try {
+      const response = await postData({ action: 'retract', id: entry.action_id, confirmed: true });
+      const result = await response.json();
+      const success = response.ok && result.ok === true && result.retracted === true;
+      status.textContent = success ? '已撤回。' : response.status === 429 ? '已限流，请稍后刷新。'
+        : response.status === 403 ? '仅服务本机回环可撤回。'
+        : [409, 410].includes(response.status) ? '会话已变化或过期，请刷新。' : failure;
+      refresh = success || response.status === 429;
+    } catch {
+      status.textContent = failure;
+    } finally {
+      inFlight = false;
+      $('refresh').disabled = false;
+    }
+    if (refresh) await load(false);
+  };
+}
 function showResponse(d) {
   const paused = d.polling?.state === 'paused';
   const notice = $('pollingNotice');
@@ -175,8 +219,8 @@ async function load(force) {
   $('refresh').disabled = true;
   try {
     const r = force && !$('pollingNotice').hidden
-      ? await fetch('/api/polling/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' } })
-      : await fetch('/api/data' + (force ? '?refresh=1' : ''));
+      ? await postData({ action: 'retry' })
+      : await fetch('/api/data' + (force ? '?refresh=1' : ''), { redirect: 'error' });
     showResponse(await r.json());
   } catch (e) {
     $('err').style.display = 'block'; $('err').textContent = '看板服务连接失败: ' + e;
@@ -242,32 +286,15 @@ function render(d) {
     <div class="card"><div class="k-label">状态</div><div class="k-val" style="font-size:20px">${st.suspended ? '<span class="bad">已停权</span>' : '<span class="ok">正常</span>'}</div><div class="k-sub">${esc(s.next_upgrade_need || st.parallel_hint || '暂无升档提示')}</div></div>
   `;
 
-  const recent = Array.isArray(q.recent_all) ? q.recent_all : (Array.isArray(q.recent) ? q.recent : []);
-  const passN = recent.filter(x => x.verdict === 'pass').length;
-  const failN = recent.filter(x => x.verdict === 'fail').length;
-  const pendingN = recent.filter(x => x.verdict === 'pending').length;
-  const coveredN = recent.filter(x => x.verdict === 'covered' || x.verdict === 'excluded').length;
-  $('recentRate').textContent = recent.length
-    ? `${recent.length} 条` + [
-        passN ? `通过 ${passN} 条` : '',
-        failN ? `未通过 ${failN} 条` : '',
-        pendingN ? `判定中 ${pendingN} 条` : '',
-        coveredN ? `不计入 ${coveredN} 条` : ''
-      ].filter(Boolean).map(s => ' · ' + s).join('')
-    : '0 条';
-  $('strip').innerHTML = recent.map(stripDot).join('') || '<span class="muted">暂无记录</span>';
-
-  $('rows').innerHTML = recent.map(r => `
-    <tr title="${esc(r.reason_hint || '')}">
-      <td class="muted" style="white-space:nowrap">${fmtTime(r.recorded_at || r.judged_at)}</td>
-      <td>${verdictBadge(r)}</td>
-      <td style="white-space:nowrap">用户 ${r.user_turns ?? '-'} 轮 · 助手 ${r.assistant_turns ?? '-'} 轮</td>
-      <td>
-        ${r.reason_label ? `<div class="${r.verdict === 'pending' || r.verdict === 'covered' ? '' : (r.reason_code==='secret'?'bad':'warn')}" style="font-weight:500">${esc(r.reason_label)}</div>` : ''}
-        <div class="muted">${esc(r.adoption_label || r.adoption || '')}${r.all_reasons && r.all_reasons.length ? ' · 另有: ' + esc(r.all_reasons.map(x=>x.label||x).join('、')) : ''}</div>
-        ${r.verdict === 'pending' && r.retract_hint ? `<div class="muted">${esc(r.retract_hint)}</div>` : ''}
-      </td>
-    </tr>`).join('');
+  const legacy = Array.isArray(q.recent_all) ? q.recent_all : q.recent;
+  const sessions = (Array.isArray(q.retractable) ? q.retractable : Array.isArray(legacy) ? legacy : [])
+    .filter(item => item && typeof item === 'object' && !Array.isArray(item));
+  $('sessionCount').textContent = `· ${sessions.length} 条`;
+  const enabled = d.retraction_local === true && d.polling?.state !== 'paused' && Array.isArray(q.retractable)
+    && ['127.0.0.1', '[::1]'].includes(globalThis.location?.hostname);
+  $('actionHint').textContent = enabled ? '仅冷静期内的可撤回会话允许操作。' : '当前只读 · 仅服务本机回环可撤回，Windows 不开放。';
+  $('sessionList').innerHTML = sessions.map(entry => sessionCard(entry, enabled)).join('') || '<p>暂无记录</p>';
+  $('sessionList').querySelectorAll('article').forEach((card, index) => bindRetraction(card, sessions[index]));
 
   const rc = q.reason_counts || [];
   const maxC = Math.max(1, ...rc.map(x => x.count || 0));
@@ -298,7 +325,7 @@ $('tokSave').onclick = async () => {
   const raw = $('tokInput').value.trim();
   let body = { token: raw };
   if (raw.startsWith('{')) { try { const j = JSON.parse(raw); body = { token: j.token || j.auth_token, ua: j.ua, rt: j.rt || j.refresh_token }; } catch(e){} }
-  const r = await fetch('/api/token', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  const r = await postData({ ...body, action: 'save' });
   const d = await r.json();
   if (d.ok || d.polling?.state === 'paused') {
     $('tokInput').value = '';

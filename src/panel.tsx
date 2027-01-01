@@ -24,7 +24,8 @@ const standingLabels = new Map([
   ['warning', '警告'], ['hold', '维持档位'], ['suspended', '已暂停']
 ])
 const verdictLabels = {
-  pass: ['通过', 'success'], fail: ['未通过', 'danger'], covered: ['不计入', 'neutral'],
+  pass: ['合格', 'success'], fail: ['未通过', 'danger'], covered: ['不计入判定条数', 'neutral'],
+  retracted: ['已撤回', 'neutral'],
   pending: ['判定中', 'neutral'], unknown: ['判定未知', 'neutral']
 }
 
@@ -41,6 +42,7 @@ const template = `<style>
   summary,button,input[type=checkbox] {cursor:pointer}
   summary {font-weight:600}
   details .card {border-width:1px 0 0;border-radius:0;padding:7px 0}
+  .session-times {font-variant-numeric:tabular-nums;margin-top:4px}
   .muted,small,.card,summary {font-size:12px}
   .muted,small {color:var(--muted)}
   .warning {color:#dc9318}.success {color:#18aa79}.danger {color:#ed596a}
@@ -58,6 +60,7 @@ const template = `<style>
 <div id="credentials" hidden><label>Pirten Token<input id="secret" type="password" autocomplete="off" maxlength="16384" placeholder="粘贴 Token 或 JSON"></label><button id="saveSecret">保存 Token</button></div>
 <div id="remote" class="muted" hidden>${errors.remote}</div>
 <div id="overview"></div>
+<div id="actionStatus" role="status"></div>
 <section id="records"></section>
 <details><summary>看板地址</summary>
   <label>看板基础地址<input id="address" maxlength="2048"></label><button id="saveAddress">保存地址</button>
@@ -105,12 +108,16 @@ function overview(value: DashboardSnapshot) {
 
 function record(entry: RecentRecord) {
   const [label, tone] = verdictLabels[entry.verdict]
-  const reason = entry.reason || (entry.verdict === 'pass' ? null : '原因未提供')
-  const at = entry.judgedAt ?? entry.recordedAt
-  return `<div class="card"><div class="row">${badge(label, tone)}<small>采纳 ${esc(entry.adoption ?? '未知')}</small></div>
-    ${reason ? `<p>${esc(reason)}</p>` : ''}<p>用户 ${entry.userTurns ?? '—'} 轮 · 助手 ${entry.assistantTurns ?? '—'} 轮</p>
+  const reason = entry.reason || (entry.verdict === 'fail' || entry.verdict === 'covered' ? '原因未提供' : null)
+  return `<article class="card"><div class="row">${badge(label, tone)}<small>采用状态：${esc(entry.adoption ?? '未知')}</small></div>
+    <p>用户 ${entry.userTurns ?? '—'} 轮 · 助手 ${entry.assistantTurns ?? '—'} 轮</p>
+    ${reason ? `<p>${entry.verdict === 'covered' ? '不计入原因：' : ''}<span>${esc(reason)}</span></p>` : ''}
     ${entry.reasonHint ? `<small>${esc(entry.reasonHint)}</small>` : ''}
-    ${at !== null ? `<div class="muted">${entry.judgedAt !== null ? '判定' : '记录'}于 ${time(at)}</div>` : ''}</div>`
+    <div class="muted session-times">本步录制：${time(entry.recordedAt)}<br>结算：${time(entry.judgedAt)}<br>冷静期截止：${time(entry.deadline)}</div>
+    ${entry.actionId ? `<div class="retract"><button>撤回</button><div hidden>
+      <p class="warning">确认撤回这条会话？此操作不可恢复，已通过或判定中的会话会计为未通过。</p>
+      <button>取消</button> <button>确认撤回</button></div></div>` : ''}
+    </article>`
 }
 
 export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi, 'plugin' | 'storage'>) {
@@ -166,9 +173,46 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       get('records').replaceChildren()
       return
     }
-    const expanded = (id: string) => doc.getElementById(id)?.hasAttribute('open') ? 'open' : ''
+    const expanded = (id: string, initial = false) => (doc.getElementById(id)?.hasAttribute('open') ?? initial) ? 'open' : ''
     get('records').innerHTML = `${snapshot.reasons.length ? `<details id="reasons" ${expanded('reasons')}><summary>原因统计</summary>${snapshot.reasons.map(item => `<p>${esc(item.label)} · ${item.count}</p>`).join('')}</details>` : ''}
-      <details id="recent" ${expanded('recent')}><summary>最近记录 · ${snapshot.recent.length} 条</summary>${snapshot.recent.map(record).join('') || '<p>暂无记录</p>'}</details>`
+      <details id="sessions" ${expanded('sessions', true)}><summary>会话操作 · ${snapshot.recent.length} 条</summary>
+      <small>${snapshot.localActions ? '仅冷静期内的可撤回会话允许操作。' : '当前只读 · 仅服务本机回环可撤回，Windows 不开放。'}</small>
+      ${snapshot.recent.map(record).join('') || '<p>暂无记录</p>'}</details>`
+    const cards = get('sessions').querySelectorAll('article')
+    snapshot.recent.forEach((entry, index) => {
+      const area = cards[index].querySelector<HTMLElement>('.retract')
+      if (!area || !entry.actionId) return
+      const id = entry.actionId
+      const [start, cancel, confirm] = Array.from(area.querySelectorAll('button'))
+      const prompt = area.querySelector('div')!
+      start.onclick = () => {
+        if (busy) return
+        start.hidden = true
+        prompt.hidden = false
+      }
+      cancel.onclick = () => {
+        prompt.hidden = true
+        start.hidden = false
+      }
+      confirm.onclick = () => run('撤回结果未知，请刷新核对。', async () => {
+        if (prompt.hidden || !area.isConnected) return
+        get('sessions').querySelectorAll('.retract').forEach(item => item.remove())
+        const status = get('actionStatus')
+        if (!entry.deadline || entry.deadline <= Date.now()) {
+          status.textContent = '已超过冷静期，请刷新。'
+          return
+        }
+        status.textContent = '正在撤回…'
+        const reply = await plugin.request('dashboard.retract', { address, id, confirmed: true }, { signal, timeoutMs: 25_000 })
+          .catch(() => ({ ok: false, error: 'failed' } as const))
+        if (signal.aborted) return
+        status.textContent = reply.ok ? '已撤回。' : {
+          denied: '仅服务本机回环可撤回。', expired: '会话已变化或过期，请刷新。', limited: '已限流，请稍后刷新。',
+          failed: '撤回未确认，请刷新核对，不会自动重试。'
+        }[reply.error]
+        if (reply.ok || reply.error === 'limited') await readSnapshot()
+      })
+    })
   }
   function bindHint() {
     const host = parseBindHost(input('bind').value)
@@ -196,6 +240,7 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       needsToken = false
       input('secret').value = ''
       get('overview').replaceChildren()
+      get('actionStatus').replaceChildren()
       get('records').replaceChildren()
     }
     address = input('address').value = next.origin

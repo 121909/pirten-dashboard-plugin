@@ -40,25 +40,36 @@ function verdict(value: unknown): RecentRecord['verdict'] {
     case 'fail':
     case 'covered':
     case 'pending':
+    case 'retracted':
       return value
+    case 'excluded':
+      return 'covered'
     default:
       return 'unknown'
   }
 }
 
-function recentRecord(value: unknown): RecentRecord[] {
+function recentRecord(value: unknown, local: boolean): RecentRecord[] {
   const record = object(value)
   if (!record) return []
+  const reasons = Array.isArray(record.all_reasons) ? record.all_reasons : []
+  const labels = [text(record.reason_label), ...reasons.map(item => text(object(item)?.label) ?? text(item))]
+  const hints = [text(record.reason_hint, 500), ...reasons.map(item => text(object(item)?.hint, 500))]
+  const deadline = timestamp(record.deadline)
+  const actionId = record.action_id
 
   return [{
-    verdict: verdict(record.verdict),
+    verdict: verdict(record.verdict ?? record.pre_retract_status),
     userTurns: count(record.user_turns),
     assistantTurns: count(record.assistant_turns),
-    reason: text(record.reason_label) ?? text(record.reason_code),
-    reasonHint: text(record.reason_hint, 500),
-    adoption: text(record.adoption),
+    reason: [...new Set(labels.filter(Boolean))].join('、') || text(record.reason_code),
+    reasonHint: [...new Set(hints.filter(Boolean))].join(' ') || null,
+    adoption: text(record.adoption) ?? text(record.adoption_label),
     judgedAt: timestamp(record.judged_at),
-    recordedAt: timestamp(record.recorded_at)
+    recordedAt: timestamp(record.recorded_at),
+    deadline,
+    ...(local && deadline && deadline > Date.now() && typeof actionId === 'string' && /^[a-f0-9]{32}$/.test(actionId)
+      ? { actionId } : {})
   }]
 }
 
@@ -93,7 +104,7 @@ function accountStatus(value: unknown): AccountStatus[] {
 }
 
 /** Project the API response onto the fields the sidebar displays. */
-export function toSnapshot(value: unknown): DashboardSnapshot | null {
+export function toSnapshot(value: unknown, allowActions = false): DashboardSnapshot | null {
   const data = object(value)
   if (!data || typeof data.ok !== 'boolean') return null
   const accounts = Array.isArray(data.accounts) ? data.accounts.slice(0, 8).flatMap(accountStatus) : []
@@ -109,10 +120,12 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
 
   const standing = { ...qualityStanding, ...statusStanding }
   const reasons = Array.isArray(quality?.reason_counts) ? quality.reason_counts : []
-  // Prefer recent_all (includes pending records); fall back for older backends.
-  const recent = Array.isArray(quality?.recent_all)
+  const legacy = Array.isArray(quality?.recent_all)
     ? quality.recent_all
     : (Array.isArray(quality?.recent) ? quality.recent : [])
+  const sessions = Array.isArray(quality?.retractable) ? quality.retractable : legacy.slice(0, 30)
+  const local = allowActions && data.retraction_local === true && Array.isArray(quality?.retractable)
+    && object(data.polling)?.state !== 'paused'
 
   return {
     ...(accounts.length ? { accounts } : {}),
@@ -132,6 +145,7 @@ export function toSnapshot(value: unknown): DashboardSnapshot | null {
     standing: text(summary?.status) ?? text(standing.status),
     suspended: bool(standing.suspended),
     reasons: reasons.flatMap(reasonCount).sort((a, b) => b.count - a.count).slice(0, 20),
-    recent: recent.slice(0, 30).flatMap(recentRecord)
+    ...(local ? { localActions: true } : {}),
+    recent: sessions.flatMap(entry => recentRecord(entry, local))
   }
 }
