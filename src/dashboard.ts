@@ -73,13 +73,6 @@ function recentRecord(value: unknown, local: boolean): RecentRecord[] {
   }]
 }
 
-function reasonCount(value: unknown): DashboardSnapshot['reasons'] {
-  const reason = object(value)
-  const label = text(reason?.label) ?? text(reason?.code)
-  const total = count(reason?.count)
-  return label !== null && total !== null ? [{ label, count: total }] : []
-}
-
 function accountStatus(value: unknown): AccountStatus[] {
   const data = object(value)
   if (!data || typeof data.ok !== 'boolean') return []
@@ -119,7 +112,6 @@ export function toSnapshot(value: unknown, allowActions = false): DashboardSnaps
   if (!accounts.length && !summary && !statusStanding && !qualityStanding) return null
 
   const standing = { ...qualityStanding, ...statusStanding }
-  const reasons = Array.isArray(quality?.reason_counts) ? quality.reason_counts : []
   const legacy = Array.isArray(quality?.recent_all)
     ? quality.recent_all
     : (Array.isArray(quality?.recent) ? quality.recent : [])
@@ -144,7 +136,6 @@ export function toSnapshot(value: unknown, allowActions = false): DashboardSnaps
     concurrencyMax: count(standing.parallel_max) ?? count(summary?.concurrency_max),
     standing: text(summary?.status) ?? text(standing.status),
     suspended: bool(standing.suspended),
-    reasons: reasons.flatMap(reasonCount).sort((a, b) => b.count - a.count).slice(0, 20),
     ...(local ? { localActions: true } : {}),
     recent: sessions.flatMap(entry => recentRecord(entry, local))
   }

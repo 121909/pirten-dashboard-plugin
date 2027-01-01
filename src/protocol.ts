@@ -43,7 +43,6 @@ export type DashboardSnapshot = {
   concurrencyMax: number | null
   standing: string | null
   suspended: boolean | null
-  reasons: { label: string; count: number }[]
   recent: RecentRecord[]
 }
 
@@ -57,10 +56,14 @@ export type TokenReply =
   | { ok: true; tokenConfigured: true }
   | { ok: false; error: DashboardError | 'remote' | 'invalid_token' | 'address_changed' }
 
+export const MAX_ACCOUNT_BYTES = 16 * 1024
+export type ImportReply = { ok: true } | { ok: false; error: 'invalid' | 'denied' | 'full' | 'unsupported' | 'failed' }
+
 export type RetractReply = { ok: true } | { ok: false; error: 'denied' | 'expired' | 'limited' | 'failed' }
 
 declare module 'orca' {
   interface PluginRequests {
+    'dashboard.importAccount': { input: { address: string; content: string }; output: ImportReply }
     'dashboard.read': { output: DashboardReply }
     'dashboard.retract': { input: { address: string; id: string; confirmed: true }; output: RetractReply }
     'dashboard.saveToken': { input: { address: string; token: string }; output: TokenReply }

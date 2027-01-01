@@ -2,10 +2,25 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost
 } from './address'
+import { MAX_ACCOUNT_BYTES, type ImportReply } from './protocol'
 import { openCredentials } from './credentials'
 import { object, toSnapshot } from './dashboard'
 import { startLocalServer, type LocalServer } from './local-server'
 import type { DashboardReply, RetractReply, TokenReply } from './protocol'
+
+// Catch accidental file selections locally. The server validates the original
+// bytes, including duplicate keys that JSON.parse would silently collapse.
+const accountFields = new Set(['auth_token', 'refresh_token', 'user_agent', 'username'])
+function isAccountDocument(content: string): boolean {
+  try {
+    const account = object(JSON.parse(content))
+    return !!account && Object.hasOwn(account, 'auth_token')
+      && Object.entries(account).every(([key, value]) =>
+        accountFields.has(key) && typeof value === 'string' && value.trim().length > 0)
+  } catch {
+    return false
+  }
+}
 
 type Address = NonNullable<ReturnType<typeof parseAddress>>
 type ServiceReply =
@@ -155,6 +170,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     return inFlight
   })
   orca.panels.handle('dashboard.saveToken', input => run(() => saveToken(input)))
+  orca.panels.handle('dashboard.importAccount', input => run(async (): Promise<ImportReply> => {
+    if (typeof input?.content !== 'string' || !input.content.trim()
+      || Buffer.byteLength(input.content, 'utf8') > MAX_ACCOUNT_BYTES) return { ok: false, error: 'invalid' }
+    try {
+      const { address } = await getConfig()
+      if (address.origin !== DEFAULT_ADDRESS || input.address !== address.origin) return { ok: false, error: 'denied' }
+      if (!isAccountDocument(input.content)) return { ok: false, error: 'invalid' }
+      const response = await fetch(`${DEFAULT_ADDRESS}/api/accounts/import`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: input.content,
+        credentials: 'omit', redirect: 'error',
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)])
+      })
+      if (response.status === 201 && object(await response.json())?.ok === true) return { ok: true }
+      const status = response.status
+      return { ok: false, error: status === 409 ? 'full' : status === 403 ? 'denied'
+        : status === 404 ? 'unsupported' : status === 400 || status === 413 ? 'invalid' : 'failed' }
+    } catch {
+      return { ok: false, error: 'failed' }
+    }
+  }))
   orca.panels.handle('dashboard.retract', input => run(async (): Promise<RetractReply> => {
     const { address, bindHost } = await getConfig()
     if (!loopback(address.origin) || input?.confirmed !== true || input.address !== address.origin

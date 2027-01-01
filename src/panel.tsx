@@ -1,6 +1,6 @@
 import type { OrcaFrameApi } from 'orca/frame'
 import { ADDRESS_KEY, BIND_HOST_KEY, DEFAULT_ADDRESS, DEFAULT_BIND_HOST, parseAddress, parseBindHost } from './address'
-import type { AccountStatus } from './protocol'
+import { MAX_ACCOUNT_BYTES, type AccountStatus } from './protocol'
 import type { DashboardSnapshot, RecentRecord, TokenReply } from './protocol'
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
 
@@ -59,6 +59,15 @@ const template = `<style>
 <div id="message" class="warning" role="status" hidden></div>
 <div id="credentials" hidden><label>Pirten Token<input id="secret" type="password" autocomplete="off" maxlength="16384" placeholder="粘贴 Token 或 JSON"></label><button id="saveSecret">保存 Token</button></div>
 <div id="remote" class="muted" hidden>${errors.remote}</div>
+<details id="importAccount"><summary>导入账号</summary>
+  <p class="muted">仅向 ${DEFAULT_ADDRESS} 新增附加账号。HTTP 明文传输，请仅在可信内网使用。</p>
+  <p id="importHint" class="warning" hidden>请先保存默认 hostdzire 地址。</p>
+  <label>粘贴账号 JSON<input id="accountText" type="password" autocomplete="off" spellcheck="false"></label>
+  <label>或选择账号文件<input id="accountFile" type="file" accept=".json,application/json"></label>
+  <p class="muted">每次一份 credentials.json，UTF-8，最大 16 KiB。最多 7 个附加账号。</p>
+  <button id="submitAccount">确认导入</button>
+  <div id="importStatus" role="status"></div>
+</details>
 <div id="overview"></div>
 <div id="actionStatus" role="status"></div>
 <section id="records"></section>
@@ -138,6 +147,10 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
     const local = parseAddress(address)?.localPort != null
     get('credentials').hidden = !needsToken || !local
     get('remote').hidden = !needsToken || local
+    get('importHint').hidden = address === DEFAULT_ADDRESS
+    for (const id of ['accountText', 'accountFile', 'submitAccount']) {
+      input(id).disabled = busy || address !== DEFAULT_ADDRESS
+    }
     get('refresh').textContent = busy ? '读取中…' : '刷新'
     for (const id of ['address', 'bind', 'secret', 'saveAddress', 'saveBind', 'refresh']) input(id).disabled = busy
     input('saveSecret').disabled = busy || !input('secret').value.trim()
@@ -174,8 +187,7 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
       return
     }
     const expanded = (id: string, initial = false) => (doc.getElementById(id)?.hasAttribute('open') ?? initial) ? 'open' : ''
-    get('records').innerHTML = `${snapshot.reasons.length ? `<details id="reasons" ${expanded('reasons')}><summary>原因统计</summary>${snapshot.reasons.map(item => `<p>${esc(item.label)} · ${item.count}</p>`).join('')}</details>` : ''}
-      <details id="sessions" ${expanded('sessions', true)}><summary>会话操作 · ${snapshot.recent.length} 条</summary>
+    get('records').innerHTML = `<details id="sessions" ${expanded('sessions', true)}><summary>会话操作 · ${snapshot.recent.length} 条</summary>
       <small>${snapshot.localActions ? '仅冷静期内的可撤回会话允许操作。' : '当前只读 · 仅服务本机回环可撤回，Windows 不开放。'}</small>
       ${snapshot.recent.map(record).join('') || '<p>暂无记录</p>'}</details>`
     const cards = get('sessions').querySelectorAll('article')
@@ -230,12 +242,52 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
     if (reply.ok) await readSnapshot()
     else message(errors[reply.error])
   })
+  function clearImport() {
+    input('accountText').value = ''
+    input('accountFile').value = ''
+  }
+  const importStatus = get('importStatus')
+  const invalidAccount = '请选择一份有效的账号 JSON 或粘贴其内容，最大 16 KiB。'
+  get('submitAccount').onclick = () => run('导入结果未知，请刷新核对。', async () => {
+    if (address !== DEFAULT_ADDRESS) return
+    const file = input('accountFile').files?.[0]
+    let content = input('accountText').value
+    clearImport()
+    importStatus.textContent = invalidAccount
+    if (file) {
+      if (content || file.size > MAX_ACCOUNT_BYTES) return
+      try {
+        content = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
+      } catch {
+        return
+      }
+    }
+    if (signal.aborted || !content.trim() || new TextEncoder().encode(content).length > MAX_ACCOUNT_BYTES) return
+    importStatus.textContent = '正在导入…'
+    const reply = await plugin.request('dashboard.importAccount', { address, content }, { signal, timeoutMs: 15_000 })
+      .catch(() => ({ ok: false, error: 'failed' } as const))
+    if (signal.aborted) return
+    importStatus.textContent = reply.ok ? '已新增账号。登录状态以刷新结果为准。' : {
+      invalid: invalidAccount, denied: '地址已更改或来源不允许，请核对后再导入。',
+      full: '附加账号已满。', unsupported: '当前服务不支持导入，请先更新独立服务。',
+      failed: '导入结果未知，请刷新核对，不会自动重试。'
+    }[reply.error]
+    if (reply.ok) {
+      try {
+        await readSnapshot()
+      } catch {
+        if (!signal.aborted) message('账号已导入，暂时无法刷新看板。')
+      }
+    }
+  })
   get('saveAddress').onclick = () => run('无法保存看板地址，请重试。', async () => {
     const next = parseAddress(input('address').value)
     if (!next) return message('请输入 HTTP 或 HTTPS 基础地址，例如 http://127.0.0.1:8765。')
     await storage.set(ADDRESS_KEY, next.origin)
     if (signal.aborted) return
     if (next.origin !== address) {
+      clearImport()
+      importStatus.textContent = ''
       snapshot = null
       needsToken = false
       input('secret').value = ''
@@ -274,6 +326,7 @@ export function mountPanel(doc: Document, { plugin, storage }: Pick<OrcaFrameApi
   }, 30_000)
   return () => {
     controller.abort()
+    clearImport()
     clearInterval(timer)
     input('secret').value = ''
   }

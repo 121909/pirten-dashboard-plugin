@@ -51,10 +51,6 @@ export const snapshotFixture: DashboardSnapshot = {
   concurrencyMax: 5,
   standing: 'exempt',
   suspended: false,
-  reasons: [
-    { label: '达到质量要求', count: 7 },
-    { label: '轮次不足', count: 1 }
-  ],
   recent: [{
     verdict: 'fail',
     userTurns: 2,

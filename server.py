@@ -23,6 +23,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 # The production supervisor starts this script with Python's isolated mode (-I).
 sys.path.insert(0, str(BASE / "server"))
+from account_import import allowed_source, new_slot, read_account
 from account import account_fields, as_dict, fetch_today_cost, public_data, recent_all
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
 from retraction import Retractions, local_request, read_action, retract_response
@@ -330,14 +331,19 @@ class AccountMonitor:
             return self.get_data(force=True)
 
 
-def load_accounts(directory):
-    monitors = [AccountMonitor(directory)]
+def account_slots(directory):
     for slot in sorted((directory / "accounts.d").glob("*")):
         path = slot / CRED_FILE.name
         if path.is_file() and not slot.is_symlink() and not path.is_symlink():
-            monitors.append(AccountMonitor(slot))
-            if len(monitors) == MAX_ACCOUNTS:
-                break
+            yield slot
+
+
+def load_accounts(directory):
+    monitors = [AccountMonitor(directory)]
+    for slot in account_slots(directory):
+        monitors.append(AccountMonitor(slot))
+        if len(monitors) == MAX_ACCOUNTS:
+            break
     return monitors
 
 
@@ -363,18 +369,38 @@ def with_accounts(main, others=()):
     return {**main, "accounts": [account_summary(data) for data in (main, *others)]}
 
 
+import_lock = threading.Lock()
 accounts = load_accounts(STATE_DIR)
 primary = accounts[0]
 pool = ThreadPoolExecutor(max_workers=MAX_ACCOUNTS)
 
 
+def add_account(credentials):
+    global accounts
+    with import_lock:
+        # Count both loaded and manually provisioned slots without opening their files.
+        if STATE_DIR.is_symlink() or (STATE_DIR / "accounts.d").is_symlink():
+            raise OSError
+        occupied = {monitor.path.parent for monitor in accounts[1:]}
+        occupied.update(account_slots(STATE_DIR))
+        if len(occupied) >= MAX_ACCOUNTS - 1:
+            return False
+        with new_slot(STATE_DIR, credentials, CRED_FILE.name) as slot:
+            monitor = AccountMonitor(slot)
+            updated = [primary, *sorted([*accounts[1:], monitor], key=lambda item: item.path.parent.name)]
+            threading.Thread(target=monitor.resume_polling_at_deadline, daemon=True).start()
+            accounts = updated
+        return True
+
+
 def get_data(force=False):
-    if len(accounts) == 1:
+    current = accounts
+    if len(current) == 1:
         return with_accounts(primary.get_data(force))
-    futures = [monitor.schedule(force) for monitor in accounts]
+    futures = [monitor.schedule(force) for monitor in current]
     wait(futures, timeout=3.5)
     results = []
-    for monitor, future in zip(accounts, futures):
+    for monitor, future in zip(current, futures):
         if future.done():
             results.append(future.result())
         else:
@@ -398,7 +424,22 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, payload):
         self._send(code, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
+    def import_account(self):
+        if not allowed_source(self.client_address[0], self.headers):
+            return self._json(403, {"ok": False})
+        try:
+            credentials = read_account(self)
+        except (ValueError, RecursionError, OSError):
+            return self._json(400, {"ok": False})
+        try:
+            added = add_account(credentials)
+        except (OSError, RuntimeError):
+            return self._json(500, {"ok": False})
+        self._json(201 if added else 409, {"ok": added})
+
     def do_POST(self):
+        if self.path == "/api/accounts/import":
+            return self.import_account()
         data = None
         if self.path == "/api/data":
             try:
@@ -471,8 +512,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, payload)
         elif url.path == "/api/health":
             self._json(200, primary.polling_payload({"ok": True}))
-        elif url.path in ("/", "/index.html"):
-            self._send(200, (BASE / "index.html").read_bytes(), "text/html; charset=utf-8")
         else:
             self._send(404, b"not found", "text/plain")
 

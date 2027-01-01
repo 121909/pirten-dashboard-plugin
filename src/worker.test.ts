@@ -67,6 +67,8 @@ test('reads only hostdzire quality data and renders no gateway after opening and
     await view.press({ text: '刷新' })
     assert.deepEqual(calls, [`${DEFAULT_ADDRESS}/api/data`, `${DEFAULT_ADDRESS}/api/data`])
     assert.match(view.tree(), /今日消费/)
+    assert.ok(!/原因统计|达到质量要求/.test(view.tree()))
+    assert.match(view.tree(), /导入账号/)
     assert.match(view.tree(), /并发档位/)
     assert.ok(!/agent2api|路由|网关/.test(view.tree()))
     assert.equal(view.document.querySelector('#graph'), null)
@@ -141,7 +143,7 @@ test('accepts standalone legacy polling without a snapshot and ignores untrusted
   assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
 })
 
-test('keeps only dashboard fields, sorts reason counts and normalizes timestamps', () => {
+test('keeps only dashboard fields, drops aggregate reasons and normalizes timestamps', () => {
   const snapshot = toSnapshot(apiFixture)
   assert.deepEqual(snapshot, snapshotFixture)
   assert.equal(JSON.stringify(snapshot).includes(fixtureOnly), false)
@@ -531,4 +533,113 @@ test('prefers secrets for managed credentials and migrates the storage fallback 
   await reopened.deactivate()
   assert.equal(protectedHost.data().secrets[key], JSON.stringify(record))
   assert.equal(protectedHost.data().storage[key], undefined)
+})
+
+const accountDocument = JSON.stringify({ auth_token: fixtureOnly, username: 'example-account' })
+
+test('imports pasted and uploaded JSON through the worker without echoing or retaining account contents', async () => {
+  const original = globalThis.fetch
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  const content = accountDocument
+  const calls: string[] = []
+  let view: Awaited<ReturnType<typeof mountFrame>> | undefined
+  let reads = 0
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'GET') {
+      reads++
+      return Response.json(apiFixture)
+    }
+    assert.equal(String(url), `${DEFAULT_ADDRESS}/api/accounts/import`)
+    assert.equal(init?.method, 'POST')
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.credentials, 'omit')
+    calls.push(String(init.body))
+    const valid = init.body === content
+    return Response.json({ ok: valid, raw: fixtureOnly }, { status: valid ? 201 : 400 })
+  }
+  try {
+    view = await mountFrame(host)
+    await view.toggle({ type: 'Collapsible', label: '导入账号' })
+    const text = view.document.querySelector<HTMLInputElement>('#accountText')!
+    const file = view.document.querySelector<HTMLInputElement>('#accountFile')!
+    assert.equal(text.type, 'password')
+    assert.equal(file.type, 'file')
+    await view.type({ label: '粘贴账号 JSON' }, content)
+    await view.press({ text: '确认导入' })
+    assert.equal(text.value, '')
+    assert.match(view.tree(), /已新增账号/)
+    for (const value of [content, fixtureOnly, '{}', 'x'.repeat(16385), new Uint8Array([0xff])]) {
+      Object.defineProperty(file, 'files', { value: [new Blob([value])], configurable: true })
+      await view.press({ text: '确认导入' })
+      assert.equal(file.value, '')
+      assert.match(view.tree(), value === content ? /已新增账号/ : /有效的账号 JSON/)
+      assert.ok(!view.tree().includes(fixtureOnly))
+    }
+    await view.type({ label: '粘贴账号 JSON' }, content)
+    Object.defineProperty(file, 'files', { value: [new Blob([content])], configurable: true })
+    await view.press({ text: '确认导入' })
+    assert.match(view.tree(), /有效的账号 JSON/)
+    assert.equal(text.value, '')
+    assert.deepEqual(calls, [content, content])
+    assert.equal(reads, 3)
+    assert.ok(!JSON.stringify(host.data().storage).includes(fixtureOnly))
+    assert.deepEqual(worker.logs, [])
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view?.unmount()
+    await worker.deactivate()
+    globalThis.fetch = original
+  }
+})
+
+test('rejects stale and non-hostdzire import destinations and enforces UTF-8 byte limits before sending', async () => {
+  const original = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => { calls++; throw new Error(fixtureOnly) }
+  const other = 'https://remote.example:8765'
+  try {
+    for (const address of [DEFAULT_ADDRESS, other]) {
+      const worker = await mountWorker(main, { host: mockHost({ storage: { [ADDRESS_KEY]: address } }) })
+      try {
+        const submit = (address: string, content: string) => worker.request('dashboard.importAccount', { address, content })
+        assert.deepEqual(await submit(other, fixtureOnly), { ok: false, error: 'denied' })
+        if (address === other) assert.deepEqual(await submit(DEFAULT_ADDRESS, fixtureOnly), { ok: false, error: 'denied' })
+        assert.deepEqual(await submit(address, '测'.repeat(6000)), { ok: false, error: 'invalid' })
+      } finally {
+        await worker.deactivate()
+      }
+    }
+    assert.equal(calls, 0)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('reports only fixed import errors and never retries uncertain writes', async () => {
+  const original = globalThis.fetch
+  const worker = await mountWorker(main, { host: mockHost() })
+  const cases = [
+    [400, 'invalid'], [403, 'denied'], [404, 'unsupported'], [409, 'full'],
+    [500, 'failed'], [201, 'failed'], [0, 'failed']
+  ] as const
+  let writes = 0
+  try {
+    for (const [status, error] of cases) {
+      globalThis.fetch = async () => {
+        writes++
+        if (!status) throw new Error(fixtureOnly)
+        return Response.json({ ok: false, error: fixtureOnly }, { status })
+      }
+      const reply = await worker.request('dashboard.importAccount', {
+        address: DEFAULT_ADDRESS, content: accountDocument
+      })
+      assert.deepEqual(reply, { ok: false, error })
+    }
+    assert.equal(writes, cases.length)
+    assert.deepEqual(worker.logs, [])
+  } finally {
+    globalThis.fetch = original
+    await worker.deactivate()
+  }
 })
