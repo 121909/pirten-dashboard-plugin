@@ -438,8 +438,19 @@ class WorkerLinks:
         with self.lock:
             if self._expire(now_ms()):
                 self._persist()
-            matches = {(r["recorded_at_ms"], (r["user_turns"], r["assistant_turns"])): r["ref"]
-                       for r in self._results().values() if r["status"] == "inferred"}
+            candidates = defaultdict(set)
+            for dispatch_id, result in self._results().items():
+                if result["status"] == "inferred":
+                    candidates[(result["recorded_at_ms"],
+                                (result["user_turns"], result["assistant_turns"]))].add(
+                                    (result["ref"], dispatch_id))
+            # A duplicate evidence key is not a safe association. Leave the
+            # public row undecorated instead of selecting whichever dispatch
+            # happened to be visited last.
+            matches = {
+                key: next(iter(pairs))[0]
+                for key, pairs in candidates.items() if len(pairs) == 1
+            }
             if matches:
                 for index, row in enumerate(rows):
                     ref = matches.get((stamp_ms(row), turns(row)))
@@ -459,15 +470,21 @@ class WorkerLinks:
         with self.lock:
             if self._expire(now_ms()):
                 self._persist()
-            matches = {}
+            candidates = defaultdict(set)
             results = self._results()
             for key, entry in self.dispatches.items():
                 result = results.get(key)
                 if result and result.get("status") == "inferred":
-                    matches[(result["recorded_at_ms"],
-                             (result["user_turns"], result["assistant_turns"]))] = {
-                        "worker_ref": result["ref"], "dispatch_id": key,
-                    }
+                    candidates[(result["recorded_at_ms"],
+                                (result["user_turns"], result["assistant_turns"]))].add(
+                                    (result["ref"], key))
+            # Do not guess when two dispatches resolve to the same evidence.
+            # The notifier needs both fields from one complete association.
+            matches = {}
+            for evidence, pairs in candidates.items():
+                if len(pairs) == 1:
+                    worker_ref, dispatch_id = next(iter(pairs))
+                    matches[evidence] = {"worker_ref": worker_ref, "dispatch_id": dispatch_id}
             return {
                 index: matches[(stamp_ms(row), turns(row))]
                 for index, row in enumerate(rows)

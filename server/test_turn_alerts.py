@@ -51,10 +51,13 @@ class TurnAlertTests(unittest.TestCase):
         return {"recorded_at": "2027-01-02T12:00:00Z", "user_turns": 20,
                 "assistant_turns": assistants, "action_id": "private-action"}
 
-    def wait(self):
+    def wait(self, count=1):
         self.assertTrue(self.ready.wait(1))
-        self.assertEqual(len(self.calls), 1)
-        return json.loads(self.calls[0][0].data)
+        deadline = time.monotonic() + 1
+        while len(self.calls) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.calls), count)
+        return json.loads(self.calls[-1][0].data)
 
     def test_threshold_payload_and_duplicate_suppression(self):
         self.assertEqual(self.notifier.notify([self.row()], "primary"), 1)
@@ -68,10 +71,15 @@ class TurnAlertTests(unittest.TestCase):
         self.assertEqual(self.notifier.notify([self.row(70)], "primary"), 0)
 
     def test_limit_and_invalid_url_are_quiet(self):
-        self.assertEqual(self.notifier.notify([self.row(120)]), 1)
-        self.wait()
+        self.assertEqual(self.notifier.notify([self.row(85)]), 2)
+        self.wait(2)
+        self.assertEqual({json.loads(request.data)["kind"] for request, _ in self.calls},
+                         {"sweet_entry", "near_limit"})
+        first = json.loads(self.calls[0][0].data)
+        self.assertEqual(first["kind"], "near_limit")
+        self.assertEqual(first["threshold"], 100)
         self.webhook.write_text("not-a-url\n", encoding="utf-8")
-        self.assertEqual(self.notifier.notify([self.row(121)]), 0)
+        self.assertEqual(self.notifier.notify([self.row(100)]), 0)
 
     def test_webhook_failure_does_not_raise_or_block(self):
         self.notifier.opener = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("private"))
@@ -123,7 +131,7 @@ class TurnAlertTests(unittest.TestCase):
             active_window=120,
         )
         wide.notify([])
-        self.assertEqual(wide.notify([old]), 1)
+        self.assertEqual(wide.notify([old]), 2)
 
     def test_inferred_worker_metadata_is_added_without_private_fields(self):
         links = WorkerLinks()
@@ -142,6 +150,50 @@ class TurnAlertTests(unittest.TestCase):
         self.assertRegex(payload["worker_ref"], r"^[0-9a-f]{12}$")
         self.assertEqual(payload["dispatch_id"], registration["dispatch_id"])
         self.assertNotIn("worker_id", payload)
+
+    def test_sweet_entry_is_independent_and_crossing_is_once(self):
+        row = self.row(64)
+        self.assertEqual(self.notifier.notify([row]), 0)
+        row["assistant_turns"] = 66
+        self.assertEqual(self.notifier.notify([row]), 1)
+        self.assertEqual(self.wait()["kind"], "near_sweet_entry")
+        row["assistant_turns"] = 75
+        self.assertEqual(self.notifier.notify([row]), 1)
+        self.assertEqual(self.wait(2)["kind"], "sweet_entry")
+        row["assistant_turns"] = 80
+        self.assertEqual(self.notifier.notify([row]), 0)
+
+    def test_partial_worker_link_is_not_routed(self):
+        payload = self.notifier._candidate(
+            self.row(75), "primary", {"dispatch_id": "ctx_0123456789ab"}, "sweet_entry")
+        self.assertNotIn("dispatch_id", payload)
+        self.assertNotIn("worker_ref", payload)
+
+    def test_delayed_unique_worker_link_routes_fresh_event_once(self):
+        class DelayedLinks:
+            def __init__(self):
+                self.dispatches = {"ctx_0123456789ab": object()}
+                self.ready = False
+
+            def metadata(self, rows):
+                if not self.ready:
+                    return {}
+                return {0: {"worker_ref": "0123456789ab",
+                            "dispatch_id": "ctx_0123456789ab"}}
+
+        links = DelayedLinks()
+        row = self.row(66)
+        self.assertEqual(self.notifier.notify([row], "primary", links), 0)
+        self.assertEqual(self.calls, [])
+        links.ready = True
+        row["assistant_turns"] = 67
+        self.assertEqual(self.notifier.notify([row], "primary", links), 0)
+        row["assistant_turns"] = 66
+        self.assertEqual(self.notifier.notify([row], "primary", links), 1)
+        payload = self.wait()
+        self.assertEqual(payload["worker_ref"], "0123456789ab")
+        self.assertEqual(payload["dispatch_id"], "ctx_0123456789ab")
+        self.assertEqual(self.notifier.notify([row], "primary", links), 0)
 
 
 if __name__ == "__main__":

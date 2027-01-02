@@ -24,8 +24,8 @@ from datetime import datetime, timezone
 
 DEFAULT_SWEET_ENTRY = 75
 DEFAULT_SWEET_ENTRY_NEAR = 65
-DEFAULT_LIMIT = 130
-DEFAULT_LIMIT_NEAR = 120
+DEFAULT_LIMIT = 100
+DEFAULT_LIMIT_NEAR = 85
 DEFAULT_WEBHOOK_FILE = Path.home() / ".local/share/pirten-dashboard/notify-webhook.url"
 DEFAULT_TIMEOUT = 4.0
 DEFAULT_ACTIVE_WINDOW = 10 * 60
@@ -33,6 +33,8 @@ STATE_VERSION = 1
 MAX_STATE_ENTRIES = 512
 STATE_TTL = 8 * 24 * 60 * 60
 MAX_OBSERVED_SESSIONS = 2048
+MAX_PENDING_ALERTS = 512
+PENDING_TTL = 10 * 60
 
 
 def _env_int(*names, default, minimum=0, maximum=100_000):
@@ -161,6 +163,10 @@ class TurnAlertNotifier:
         # baseline, while sent digests continue to suppress already-delivered
         # events loaded from disk.
         self._observed = {}
+        # A fresh event may be observed before its worker association becomes
+        # uniquely provable. Pending events stay in memory so a restart cannot
+        # replay or backfill an old alert.
+        self._pending = {}
         self._baseline_ready = False
         self._load()
 
@@ -281,6 +287,47 @@ class TurnAlertNotifier:
     def _observation_key(account_id, recorded_at):
         return TurnAlertNotifier._identity(account_id, recorded_at)
 
+    @staticmethod
+    def _complete_link(link):
+        if not isinstance(link, dict):
+            return None
+        worker_ref = _safe_link(link.get("worker_ref"), re.compile(r"[0-9a-f]{12}"))
+        dispatch_id = _safe_link(link.get("dispatch_id"), re.compile(r"ctx_[0-9a-f]{12}"))
+        if worker_ref and dispatch_id:
+            return {"worker_ref": worker_ref, "dispatch_id": dispatch_id}
+        return None
+
+    @staticmethod
+    def _event_key(payload, account_id=None):
+        return hashlib.sha256((TurnAlertNotifier._identity(
+            account_id, payload["recorded_at"],
+            payload["user_turns"], payload["assistant_turns"]
+        ) + ":" + payload["kind"]).encode("ascii")).hexdigest()
+
+    @staticmethod
+    def _pending_row(payload):
+        return {name: payload[name] for name in ("recorded_at", "user_turns", "assistant_turns")}
+
+    def _requires_link(self, links):
+        """Whether an unresolved association could still become unique."""
+        if links is None or not callable(getattr(links, "metadata", None)):
+            return False
+        # WorkerLinks exposes its live registrations. With no registration,
+        # an ordinary unbound webhook remains useful. Unknown link providers
+        # are treated conservatively and must prove a complete pair first.
+        registrations = getattr(links, "dispatches", None)
+        return registrations is None or bool(registrations)
+
+    def _remember_pending(self, key, payload, account_id, now):
+        self._pending.setdefault(key, {
+            "row": self._pending_row(payload),
+            "account_id": account_id,
+            "kind": payload["kind"],
+            "created_at": now,
+        })
+        while len(self._pending) > MAX_PENDING_ALERTS:
+            self._pending.pop(next(iter(self._pending)))
+
     def _remember(self, key, assistant_turns, active):
         self._observed[key] = (assistant_turns, active)
         if len(self._observed) > MAX_OBSERVED_SESSIONS:
@@ -289,7 +336,7 @@ class TurnAlertNotifier:
             # without limit while retaining the newest observations.
             self._observed.pop(next(iter(self._observed)))
 
-    def _candidate(self, row, account_id, link=None):
+    def _candidate(self, row, account_id, link=None, kind=None):
         if not isinstance(row, dict):
             return None
         user_turns = _safe_turn(row.get("user_turns"))
@@ -298,12 +345,23 @@ class TurnAlertNotifier:
         if user_turns is None or assistant_turns is None or recorded_at is None:
             return None
         t = self.thresholds
-        if t.sweet_entry_near <= assistant_turns < t.sweet_entry:
-            kind, threshold = "near_sweet_entry", t.sweet_entry
+        if kind is None:
+            if t.sweet_entry_near <= assistant_turns < t.sweet_entry:
+                kind = "near_sweet_entry"
+            elif assistant_turns >= t.limit_near:
+                kind = "near_limit"
+            elif assistant_turns >= t.sweet_entry:
+                kind = "sweet_entry"
+        if kind == "near_sweet_entry" and t.sweet_entry_near <= assistant_turns < t.sweet_entry:
+            threshold = t.sweet_entry
             message = f"助手轮数 {assistant_turns}，临近黄金区间 {t.sweet_entry}–{t.limit} 入口，请尽快收尾"
-        elif assistant_turns >= t.limit_near:
-            kind, threshold = "near_limit", t.limit
-            message = f"助手轮数 {assistant_turns}，临近会话上限 {t.limit}，请尽快收尾"
+        elif kind == "sweet_entry" and assistant_turns >= t.sweet_entry:
+            threshold = t.sweet_entry
+            message = f"助手轮数 {assistant_turns}，达到黄金区间 {t.sweet_entry} 入口，请尽快收尾"
+        elif kind == "near_limit" and assistant_turns >= t.limit_near:
+            threshold = t.limit
+            status = "已达到" if assistant_turns >= t.limit else "临近"
+            message = f"助手轮数 {assistant_turns}，{status}会话上限 {t.limit}，请立即交接"
         else:
             return None
         payload = {
@@ -317,13 +375,11 @@ class TurnAlertNotifier:
         account = _safe_text(account_id, 128)
         if account:
             payload["account_id"] = account
-        if isinstance(link, dict):
-            worker_ref = _safe_link(link.get("worker_ref"), re.compile(r"[0-9a-f]{12}"))
-            dispatch_id = _safe_link(link.get("dispatch_id"), re.compile(r"ctx_[0-9a-f]{12}"))
-            if worker_ref:
-                payload["worker_ref"] = worker_ref
-            if dispatch_id:
-                payload["dispatch_id"] = dispatch_id
+        # A link is useful only as a complete, uniquely verified pair. Never
+        # route an alert with one half of an association.
+        complete_link = self._complete_link(link)
+        if complete_link:
+            payload.update(complete_link)
         return payload
 
     def _post(self, url, payload):
@@ -339,6 +395,11 @@ class TurnAlertNotifier:
                 response.read(1)
         except Exception:
             self._warn("webhook request failed")
+
+    def _post_session(self, url, events):
+        # Send a simultaneous handoff first without blocking other sessions.
+        for event in sorted(events, key=lambda item: item["kind"] != "near_limit"):
+            self._post(url, event)
 
     def notify(self, rows, account_id=None, links=None):
         """Inspect rows and return immediately after scheduling POSTs.
@@ -357,6 +418,9 @@ class TurnAlertNotifier:
             metadata = links.metadata(rows) if links is not None and hasattr(links, "metadata") else {}
         except Exception:
             metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        requires_link = self._requires_link(links)
         scheduled = []
         now = time.time()
         with self.lock:
@@ -389,40 +453,107 @@ class TurnAlertNotifier:
                     crossed = active and self._crossed_threshold(previous_turns, assistant_turns)
                 if not crossed or not active:
                     continue
-                payload = self._candidate(row, account_id, metadata.get(index))
-                if payload is None:
-                    continue
-                key = hashlib.sha256((self._identity(
-                    account_id, payload["recorded_at"], payload["user_turns"], payload["assistant_turns"]
-                ) + ":" + payload["kind"]).encode("ascii")).hexdigest()
-                if key in self.sent:
-                    continue
-                if not url:
-                    continue
-                # Mark before starting the daemon request to avoid concurrent
-                # refreshes creating duplicate deliveries.
-                self.sent[key] = now
-                scheduled.append(payload)
+                previous_turns = previous[0] if previous is not None else None
+                for kind in self._crossed_thresholds(previous_turns, assistant_turns):
+                    payload = self._candidate(row, account_id, metadata.get(index), kind)
+                    if payload is None:
+                        continue
+                    key = self._event_key(payload, account_id)
+                    if key in self.sent:
+                        self._pending.pop(key, None)
+                        continue
+                    if not url:
+                        continue
+                    if requires_link and self._complete_link(metadata.get(index)) is None:
+                        self._remember_pending(key, payload, account_id, now)
+                        continue
+                    # Mark before starting the daemon request to avoid concurrent
+                    # refreshes creating duplicate deliveries.
+                    self.sent[key] = now
+                    self._pending.pop(key, None)
+                    scheduled.append(payload)
+            pending_items = list(self._pending.items()) if url and requires_link else []
+            if pending_items:
+                # Re-check unresolved events against the current snapshot only.
+                # This keeps evidence requirements exact and prevents a pending
+                # event from being backfilled after its row has disappeared.
+                for key, pending in pending_items:
+                    if key not in self._pending:
+                        continue
+                    if now - pending["created_at"] > PENDING_TTL:
+                        del self._pending[key]
+                        continue
+                    pending_row = pending["row"]
+                    matches = [
+                        index for index, row in enumerate(rows)
+                        if (
+                            _safe_recorded_at(row.get("recorded_at")),
+                            _safe_turn(row.get("user_turns")),
+                            _safe_turn(row.get("assistant_turns")),
+                        ) == (
+                            pending_row["recorded_at"], pending_row["user_turns"],
+                            pending_row["assistant_turns"],
+                        )
+                    ]
+                    if len(matches) != 1:
+                        continue
+                    current_row = rows[matches[0]]
+                    if not self._is_active(current_row, pending_row["recorded_at"], now):
+                        del self._pending[key]
+                        continue
+                    link = self._complete_link(metadata.get(matches[0]))
+                    if link is None:
+                        continue
+                    payload = self._candidate(
+                        pending_row, pending["account_id"], link, pending["kind"]
+                    )
+                    if payload is None:
+                        del self._pending[key]
+                        continue
+                    resolved_key = self._event_key(payload, pending["account_id"])
+                    if resolved_key != key:
+                        del self._pending[key]
+                        continue
+                    if key in self.sent:
+                        del self._pending[key]
+                        continue
+                    self.sent[key] = now
+                    del self._pending[key]
+                    scheduled.append(payload)
             self._baseline_ready = True
             if scheduled:
                 self._persist()
         if not url:
             return 0
+        by_session = {}
         for payload in scheduled:
+            session = (payload.get("account_id"), payload["recorded_at"])
+            by_session.setdefault(session, []).append(payload)
+        for events in by_session.values():
             try:
-                threading.Thread(target=self._post, args=(url, payload), daemon=True).start()
+                threading.Thread(target=self._post_session, args=(url, events), daemon=True).start()
             except Exception:
                 self._warn("webhook request failed")
         return len(scheduled)
 
     def _crossed_threshold(self, previous_turns, current_turns):
         """Whether the current count entered one of the alert ranges."""
+        return bool(self._crossed_thresholds(previous_turns, current_turns))
+
+    def _crossed_thresholds(self, previous_turns, current_turns):
+        """Return each independently crossed threshold in stable order."""
         t = self.thresholds
-        if t.sweet_entry_near <= current_turns < t.sweet_entry:
-            return previous_turns < t.sweet_entry_near
-        if current_turns >= t.limit_near:
-            return previous_turns < t.limit_near
-        return False
+        if type(current_turns) is not int or current_turns < 0:
+            return ()
+        previous = previous_turns if type(previous_turns) is int else -1
+        crossed = []
+        if t.sweet_entry_near <= current_turns < t.sweet_entry and previous < t.sweet_entry_near:
+            crossed.append("near_sweet_entry")
+        if current_turns >= t.sweet_entry and previous < t.sweet_entry:
+            crossed.append("sweet_entry")
+        if current_turns >= t.limit_near and previous < t.limit_near:
+            crossed.append("near_limit")
+        return tuple(crossed)
 
 
 def notification_rows(quality):

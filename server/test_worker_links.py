@@ -253,6 +253,34 @@ class LinkTests(unittest.TestCase):
         actions.update(raw, payload["quality"], {"slot": 2})
         self.assertFalse(actions.links.request(LOOKUP, lookup(self.a))[1]["links"])
 
+    def test_metadata_and_annotations_drop_conflicting_evidence(self):
+        stamp = self.now - 10
+        rows = [row(stamp)]
+        results = {
+            "first": {"ref": "0123456789ab", "status": "inferred",
+                       "recorded_at_ms": stamp, "user_turns": 1, "assistant_turns": 2},
+            "second": {"ref": "abcdef012345", "status": "inferred",
+                        "recorded_at_ms": stamp, "user_turns": 1, "assistant_turns": 2},
+        }
+        with patch.object(self.links, "_results", return_value=results):
+            self.assertEqual(self.links.metadata(rows), {})
+            self.links.annotate(rows)
+        self.assertNotIn("worker_ref", rows[0])
+
+    def test_metadata_and_annotations_drop_short_code_collision(self):
+        stamp = self.now - 10
+        rows = [row(stamp)]
+        results = {
+            "first": {"ref": "0123456789ab", "status": "inferred",
+                       "recorded_at_ms": stamp, "user_turns": 1, "assistant_turns": 2},
+            "second": {"ref": "0123456789ab", "status": "inferred",
+                        "recorded_at_ms": stamp, "user_turns": 1, "assistant_turns": 2},
+        }
+        with patch.object(self.links, "_results", return_value=results):
+            self.assertEqual(self.links.metadata(rows), {})
+            self.links.annotate(rows)
+        self.assertNotIn("worker_ref", rows[0])
+
 
 class InertInput:
     """The collector sees an object with no string or network capabilities."""

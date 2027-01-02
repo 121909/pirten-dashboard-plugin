@@ -8,7 +8,7 @@
 
 ### 助手轮数临近阈值告警
 
-看板在主账号采集到新会话时检查 `assistant_turns`。默认 65（含）至 75（不含）发送 `near_sweet_entry`，达到 120 发送 `near_limit`。阈值可以通过 `DASH_NOTIFY_SWEET_ENTRY_NEAR`、`DASH_NOTIFY_SWEET_ENTRY_THRESHOLD`、`DASH_NOTIFY_LIMIT_NEAR` 和 `DASH_NOTIFY_LIMIT_THRESHOLD` 调整，默认值分别为 65、75、120、130。
+看板在主账号采集到新会话时检查 `assistant_turns`。默认 65（含）至 75（不含）发送 `near_sweet_entry`，首次达到或跨过 75 另发独立的 `sweet_entry`，达到 85 发送 `near_limit`。一次采集从低于 75 直接到达 85 时，先发交接预警，再发达标通知。每种事件只发送一次。阈值可以通过 `DASH_NOTIFY_SWEET_ENTRY_NEAR`、`DASH_NOTIFY_SWEET_ENTRY_THRESHOLD`、`DASH_NOTIFY_LIMIT_NEAR` 和 `DASH_NOTIFY_LIMIT_THRESHOLD` 调整，默认值分别为 65、75、85、100。
 
 服务启动后的首个质量快照只建立告警基线，不会回溯其中已经过阈值的历史行。后续快照只处理活跃会话，判定中的行（`judged_at` 为空或状态为 pending）始终视为活跃，已经判定的行在录制时间距当前不超过窗口时也视为活跃。窗口默认 600 秒，可用 `DASH_NOTIFY_ACTIVE_WINDOW_SECONDS` 或 `DASH_NOTIFY_ACTIVE_WINDOW` 调整，设置为 0 表示只按判定状态判断。基线之后新出现的活跃阈值行，或已有活跃行首次跨过阈值时才会发送告警。
 
@@ -16,13 +16,15 @@
 
 相同主账号、录制时间和阈值只发送一次。已发送事件的 SHA-256 摘要保存在状态目录的 `notify-alerts.json`（可用 `DASH_NOTIFY_STATE_FILE` 覆盖），保留 8 天并使用 0600 权限，重启后仍能抑制重复告警。状态文件不保存 URL、凭据、会话内容或 `action_id`。
 
+若新鲜事件对应的派单尚未形成唯一完整关联，告警会暂留内存并等待当前快照中的唯一关联。关联确认后只发送一次带完整 `worker_ref` 与 `dispatch_id` 的扁平 payload；并发歧义、短码碰撞、关联缺失或事件离开当前快照时不发送。暂留事件不写入状态文件，因此重启不会补发历史告警。
+
 告警示例（敏感地址已省略）
 
 ```json
 {"kind":"near_sweet_entry","threshold":75,"assistant_turns":66,"user_turns":20,
  "recorded_at":"2027-01-02T12:00:00Z","account_id":"primary",
  "worker_ref":"0123abcdef45","dispatch_id":"ctx_0123abcdef45",
- "message":"助手轮数 66，临近黄金区间 75–130 入口，请尽快收尾"}
+ "message":"助手轮数 66，临近黄金区间 75–100 入口，请尽快收尾"}
 ```
 
 使用独立看板时请指定版本安装 `121909/pirten-dashboard-plugin@v0.4.22`。另一个分支的 `v0.5.0` 采用直连模式。
