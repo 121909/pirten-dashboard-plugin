@@ -39,6 +39,10 @@ class TurnAlertTests(unittest.TestCase):
             self.root, webhook_file=self.webhook, opener=opener,
             thresholds=AlertThresholds(), timeout=4,
         )
+        # A real service primes its first quality snapshot as a startup
+        # baseline.  Prime an empty snapshot here so each test exercises a
+        # session appearing after startup.
+        self.assertEqual(self.notifier.notify([]), 0)
 
     def tearDown(self):
         self.directory.cleanup()
@@ -86,6 +90,40 @@ class TurnAlertTests(unittest.TestCase):
         self.assertEqual(second.notify([self.row(70)], "primary"), 0)
         self.assertEqual(second_calls, [])
         self.assertEqual((self.root / "notify-alerts.json").stat().st_mode & 0o777, 0o600)
+
+    def test_startup_baseline_skips_old_terminal_rows(self):
+        old = self.row(120)
+        old["recorded_at"] = time.time() - 3600
+        old["judged_at"] = "2027-01-01T00:00:00Z"
+        self.assertEqual(self.notifier.notify([old]), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_active_row_alerts_when_it_crosses_threshold_once(self):
+        row = self.row(64)
+        row["recorded_at"] = time.time()
+        self.assertEqual(self.notifier.notify([row]), 0)
+        row["assistant_turns"] = 66
+        self.assertEqual(self.notifier.notify([row]), 1)
+        self.wait()
+        row["assistant_turns"] = 70
+        self.assertEqual(self.notifier.notify([row]), 0)
+
+    def test_active_window_can_be_configured(self):
+        old = self.row(120)
+        old["recorded_at"] = time.time() - 61
+        old["judged_at"] = "2027-01-01T00:00:00Z"
+        narrow = TurnAlertNotifier(
+            self.root, webhook_file=self.webhook, opener=lambda request, timeout: Response(),
+            active_window=60,
+        )
+        narrow.notify([])
+        self.assertEqual(narrow.notify([old]), 0)
+        wide = TurnAlertNotifier(
+            self.root, webhook_file=self.webhook, opener=lambda request, timeout: Response(),
+            active_window=120,
+        )
+        wide.notify([])
+        self.assertEqual(wide.notify([old]), 1)
 
     def test_inferred_worker_metadata_is_added_without_private_fields(self):
         links = WorkerLinks()

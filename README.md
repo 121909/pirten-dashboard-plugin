@@ -10,6 +10,8 @@
 
 看板在主账号采集到新会话时检查 `assistant_turns`。默认 65（含）至 75（不含）发送 `near_sweet_entry`，达到 120 发送 `near_limit`。阈值可以通过 `DASH_NOTIFY_SWEET_ENTRY_NEAR`、`DASH_NOTIFY_SWEET_ENTRY_THRESHOLD`、`DASH_NOTIFY_LIMIT_NEAR` 和 `DASH_NOTIFY_LIMIT_THRESHOLD` 调整，默认值分别为 65、75、120、130。
 
+服务启动后的首个质量快照只建立告警基线，不会回溯其中已经过阈值的历史行。后续快照只处理活跃会话，判定中的行（`judged_at` 为空或状态为 pending）始终视为活跃，已经判定的行在录制时间距当前不超过窗口时也视为活跃。窗口默认 600 秒，可用 `DASH_NOTIFY_ACTIVE_WINDOW_SECONDS` 或 `DASH_NOTIFY_ACTIVE_WINDOW` 调整，设置为 0 表示只按判定状态判断。基线之后新出现的活跃阈值行，或已有活跃行首次跨过阈值时才会发送告警。
+
 看板运行时从 `DASH_NOTIFY_WEBHOOK_FILE` 指定的文件读取 webhook 地址，默认是 `~/.local/share/pirten-dashboard/notify-webhook.url`。文件须为可读的单行 HTTP(S) 地址，文件缺失、为空或内容无效时静默跳过。告警在后台线程中以 JSON POST 发送，超时不超过 4 秒，失败只记录通用错误，不影响采集和接口响应。
 
 相同主账号、录制时间和阈值只发送一次。已发送事件的 SHA-256 摘要保存在状态目录的 `notify-alerts.json`（可用 `DASH_NOTIFY_STATE_FILE` 覆盖），保留 8 天并使用 0600 权限，重启后仍能抑制重复告警。状态文件不保存 URL、凭据、会话内容或 `action_id`。
