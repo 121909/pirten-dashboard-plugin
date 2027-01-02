@@ -114,8 +114,9 @@ test('renders masked accounts, a cold pause and independent recovery using only 
     const tree = view.tree()
     assert.match(tree, /主账号 · 山河🌟…/)
     assert.match(tree, /账号 2 · abc…/)
-    assert.match(tree, /429 \/ 限流 · 暂停轮询/)
-    assert.match(tree, /下次探测：.*Retry-After/)
+    assert.match(tree, /限流 · 退避重试中/)
+    assert.match(tree, /下次重试：.*Retry-After/)
+    assert.ok(!/暂停轮询|北京时间零点|额度用尽/.test(tree))
     assert.match(tree, /暂无快照/)
     assert.match(tree, /轮询正常 · 未限流/)
     assert.match(tree, /通过率 90% · 并发 3 · 今日 \$1.2000/)
@@ -127,7 +128,7 @@ test('renders masked accounts, a cold pause and independent recovery using only 
     assert.match(view.tree(), /今日消费/)
     payload = { ...apiFixture, accounts: [{ ...first, ok: true, polling: active }, other] }
     await view.press({ text: '刷新' })
-    assert.ok(!/429|下次探测|上次缓存/.test(view.tree()))
+    assert.ok(!/退避重试中|下次重试|上次缓存/.test(view.tree()))
     assert.deepEqual(calls, Array(3).fill(`${DEFAULT_ADDRESS}/api/data`))
     assert.deepEqual(view.errors, [])
   } finally {
@@ -176,7 +177,7 @@ test('stacks all eight details, keeps extra sessions read-only and preserves col
       assert.equal(block.querySelector('button'), null)
       assert.ok(block.textContent?.includes(`名${i}…`))
       assert.ok(block.textContent?.includes(`$${9 + i}.0000`))
-      for (const label of ['暂停轮询', '上次缓存', '并发档位 4', '附加账号 · 只读', '已采用',
+      for (const label of ['退避重试中', '上次缓存', '并发档位 4', '附加账号 · 只读', '已采用',
         '账号档位 · B 档', '优先排队', '额度提示', '等待恢复']) assert.ok(block.textContent?.includes(label))
     }
     assert.ok(!/原因统计|达到质量要求/.test(view.tree()))

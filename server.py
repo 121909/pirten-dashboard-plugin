@@ -26,7 +26,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE / "server"))
 from account_import import allowed_source, new_slot, read_account
 from account import as_dict, fetch_today_cost, public_snapshot
-from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
+from polling_pause import RETRY_BACKOFF, RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
 from turn_alerts import TurnAlertNotifier, notification_rows
 from worker_links import handle_links
 from retraction import Retractions, local_request, read_action, retract_response
@@ -139,7 +139,6 @@ def try_refresh(creds: dict, path: Path) -> dict | None:
 
 
 TTL = 20
-PROBE_BACKOFF = 60
 MAX_ACCOUNTS = 8
 
 
@@ -198,8 +197,8 @@ class AccountMonitor:
             self.actions.clear()
         save_pause(self.pause_path, pause)
         self.changed.notify_all()
-        if pause and pause.source != "retry_backoff":
-            print(f"Pirten polling paused until {pause.resume_at:.3f} ({pause.source})", flush=True)
+        if pause and not previous and pause.source != "retry_backoff":
+            print(f"Pirten next polling attempt at {pause.resume_at:.3f} ({pause.source})", flush=True)
         elif previous and pause is None:
             print("Pirten polling resumed after a successful refresh", flush=True)
 
@@ -246,7 +245,7 @@ class AccountMonitor:
         elif self.pause:
             # A failed early manual probe must not shorten the existing wait.
             if self.pause.resume_at <= time.time():
-                self.set_pause(RateLimit(time.time() + PROBE_BACKOFF, "retry_backoff"))
+                self.set_pause(RateLimit(time.time() + RETRY_BACKOFF, "retry_backoff"))
             return self.paused_snapshot()
         return self.polling_payload(payload)
 

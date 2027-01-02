@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from polling_pause import RateLimit, load_pause, rate_limit
+from polling_pause import RateLimit, load_pause, rate_limit, save_pause
 
 
 BASE = Path(__file__).resolve().parent.parent
@@ -54,13 +54,39 @@ class LimitDetectionTests(unittest.TestCase):
             with self.subTest(status=status, payload=payload, headers=headers):
                 self.assertEqual(rate_limit(status, payload, headers, NOW), RateLimit(NOW + 11, "upstream_reset"))
 
-    def test_next_beijing_midnight_and_unusable_hints(self):
-        before_reset = clock("2026-12-31T15:59:59+00:00")
-        reset = clock("2026-12-31T16:00:00+00:00")
+    def test_temporary_limit_falls_back_to_one_minute_even_before_midnight(self):
+        before_reset = clock("2027-01-02T15:59:59+00:00")
         unusable = {"Retry-After": "infinite", "X-RateLimit-Reset": str(NOW - 1)}
-        payload = {"resetAt": "0001-01-01", "retry_after": "-2"}
-        self.assertEqual(rate_limit(429, payload, unusable, before_reset), RateLimit(reset, "beijing_midnight"))
-        self.assertEqual(rate_limit(429, {}, {}, reset), RateLimit(reset + 86400, "beijing_midnight"))
+        payload = {"resetAt": "0001-01-01", "retry_after": -2}
+        for status, body in (
+            (429, payload), (429, {"code": "quota_exhausted"}),
+            (200, {"code": 429}), (200, {"error": {"code": "too_many_requests"}}),
+            (503, {"message": "Too many requests"}),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertEqual(rate_limit(status, body, unusable, before_reset),
+                                 RateLimit(before_reset + 60, "retry_backoff"))
+        self.assertEqual(rate_limit(429, {}, {"Retry-After": "0"}, NOW),
+                         RateLimit(NOW + 60, "retry_backoff"))
+
+    def test_explicit_quota_is_distinct_from_legacy_midnight_pause(self):
+        now = clock("2027-01-02T11:00:00+00:00")
+        midnight = clock("2027-01-02T16:00:00+00:00")
+        quota = RateLimit(midnight, "beijing_midnight")
+        for body in ({"code": "quota_exhausted"}, {"message": "今日额度已用尽"}):
+            self.assertEqual(rate_limit(403, body, {}, now), quota)
+        PRIVATE.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=PRIVATE) as tmp:
+            path = Path(tmp) / "polling-pause.json"
+            path.write_text(json.dumps(quota._asdict()))
+            with patch("polling_pause.time.time", return_value=now):
+                self.assertEqual(load_pause(path), RateLimit(now + 60, "retry_backoff"))
+            self.assertEqual(load_pause(path), RateLimit(now + 60, "retry_backoff"))
+            save_pause(path, quota)
+            self.assertEqual(load_pause(path), quota)
+            hinted = RateLimit(midnight, "retry_after")
+            save_pause(path, hinted)
+            self.assertEqual(load_pause(path), hinted)
 
     def test_metadata_and_other_failures_do_not_trigger_pause(self):
         for status, payload in [
@@ -253,6 +279,99 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertEqual(len(self.upstream.calls), 8)
         self.request("/api/data?refresh=1")
         self.assertEqual(self.upstream.calls[8:], [QUALITY, STATUS, USAGE])
+
+    def test_repeated_429s_without_hints_retry_on_deadlines_and_restore_ttl(self):
+        original = self.request()
+        self.upstream.limited_path = QUALITY
+        self.upstream.limit_headers = {}
+        monitor = self.module.primary
+        with patch.object(self.module, "time") as clock_mock:
+            clock_mock.time.return_value = NOW
+            limited = self.request("/api/data?refresh=1")
+            self.assertEqual(limited["polling"], {
+                "state": "paused", "reason": "rate_limited",
+                "resume_source": "retry_backoff", "resume_at": NOW + 60,
+            })
+            self.assertEqual(limited["accounts"][0]["polling"], limited["polling"])
+            for attempt in range(1, 4):
+                clock_mock.time.return_value = NOW + 60 * attempt - 1
+                for _ in range(3):
+                    cached = self.request("/api/data?refresh=1")
+                    self.assertTrue(cached["cached"])
+                    self.assertEqual(cached["fetched_at"], original["fetched_at"])
+                    self.assertEqual(cached["polling"]["resume_at"], NOW + 60 * attempt)
+                self.assertEqual(len(self.upstream.calls), 3 + attempt)
+                if attempt == 3:
+                    self.set_latest()
+                clock_mock.time.return_value += 1
+                # Run the real scheduler until it goes back to sleep.
+                with patch.object(monitor.changed, "wait", side_effect=StopIteration) as wait:
+                    with self.assertRaises(StopIteration):
+                        monitor.resume_polling_at_deadline()
+                    if attempt < 3:
+                        wait.assert_called_once_with(60)
+                    else:
+                        wait.assert_called_once_with()
+            fresh = self.request()
+            self.assertEqual(fresh["polling"], {
+                "state": "active", "reason": None, "resume_source": None, "resume_at": None,
+            })
+            self.assertEqual(fresh["quality"]["summary"]["passed"], 11)
+            self.assertIsNone(load_pause(self.module.PAUSE_FILE))
+            self.assertEqual(len(self.upstream.calls), 9)
+            clock_mock.time.return_value += self.module.TTL
+            self.assertFalse(self.request()["cached"])
+            self.assertEqual(len(self.upstream.calls), 12)
+
+    def test_managed_server_uses_same_backoff_without_bypassing_it_on_refresh(self):
+        with patch.dict(os.environ, {"DASH_STATE_DIR": str(self.module.STATE_DIR)}):
+            managed = load_dashboard(BASE / "server" / "server.py")
+        managed.ORIGIN = self.module.ORIGIN
+        self.upstream.limited_path = QUALITY
+        self.upstream.limit_headers = {}
+        with patch.object(managed, "read_creds", self.module.read_creds), patch.object(managed, "time") as timer:
+            timer.time.return_value = NOW
+            result = managed.get_data()
+            self.assertEqual(result["polling"]["resume_source"], "retry_backoff")
+            self.assertEqual(result["polling"]["resume_at"], NOW + 60)
+            timer.time.return_value += 59
+            self.assertEqual(managed.get_data(force=True), result)
+            self.assertEqual(self.upstream.calls, [QUALITY])
+            self.set_latest()
+            timer.time.return_value += 1
+            self.assertTrue(managed.get_data()["ok"])
+            self.assertIsNone(managed._pause)
+            self.assertEqual(self.upstream.calls, [QUALITY, QUALITY, STATUS, USAGE])
+
+    def test_managed_refresh_propagates_429_but_keeps_login_failures(self):
+        with patch.dict(os.environ, {"DASH_STATE_DIR": str(self.module.STATE_DIR)}):
+            managed = load_dashboard(BASE / "server" / "server.py")
+        managed.ORIGIN = self.module.ORIGIN
+        self.upstream.limited_path = AUTH_REFRESH
+        self.upstream.limit_headers = {"Retry-After": "45"}
+        creds = {"refresh_token": os.urandom(16).hex()}
+        with patch.object(managed, "time") as timer:
+            timer.time.return_value = NOW
+            with self.assertRaises(managed.UpstreamRateLimited) as caught:
+                managed.try_refresh(creds)
+            self.assertEqual(caught.exception.limit, RateLimit(NOW + 45, "retry_after"))
+            for status in (401, 403, 503):
+                self.upstream.limit_status = status
+                self.assertIsNone(managed.try_refresh(creds))
+
+    def test_network_failure_on_due_probe_retries_without_losing_cache(self):
+        original = self.request()
+        monitor = self.module.primary
+        with monitor.changed:
+            monitor.set_pause(RateLimit(NOW, "retry_backoff"))
+            with patch.object(self.module, "time") as timer, patch.object(
+                monitor, "fetch_snapshot", side_effect=OSError
+            ):
+                timer.time.return_value = NOW
+                waiting = monitor.refresh_data()
+                self.assertEqual(waiting["polling"]["resume_at"], NOW + 60)
+                self.assertEqual(waiting["fetched_at"], original["fetched_at"])
+                self.assertTrue(waiting["cached"])
 
     def test_deadline_refreshes_without_dashboard_traffic(self):
         self.upstream.limited_path = QUALITY

@@ -4,6 +4,7 @@ import json
 import math
 import re
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -11,8 +12,9 @@ from typing import NamedTuple
 
 
 BEIJING = timezone(timedelta(hours=8))
-RATE_LIMIT_CODES = {
-    "429", "rate_limit", "rate_limited", "rate_limit_exceeded", "too_many_requests",
+RETRY_BACKOFF = 60
+TEMPORARY_CODES = {"429", "rate_limit", "rate_limited", "rate_limit_exceeded", "too_many_requests"}
+QUOTA_CODES = {
     "quota_exhausted", "quota_exceeded", "insufficient_quota", "daily_quota_exhausted",
     "daily_quota_exceeded", "daily_limit_exceeded", "daily_quota_used_up",
 }
@@ -70,7 +72,7 @@ def normalize_timestamp(value):
 def _retry_after(value, now):
     number = _number(value)
     if number is not None:
-        return now + max(1, number)
+        return now + max(1, number) if number else None
     return normalize_timestamp(value)
 
 
@@ -87,26 +89,37 @@ def _error_objects(payload, status):
     return objects
 
 
-def _is_limited(objects, status):
+def _limit_kind(objects, status):
+    if status == 429:
+        return "temporary"
+    quota = False
     for obj in objects:
         for key in ("code", "error_code", "type", "status", "status_code", "error"):
             value = str(obj.get(key, "")).strip().lower().replace("-", "_").replace(" ", "_")
-            if value in RATE_LIMIT_CODES:
-                return True
+            if value in TEMPORARY_CODES:
+                return "temporary"
+            if value in QUOTA_CODES:
+                quota = True
         for key in ("message", "msg", "error", "detail", "raw"):
             value = obj.get(key)
-            if isinstance(value, str) and (key != "raw" or status >= 400) and RATE_LIMIT_MESSAGE.match(value.strip()):
-                return True
-    return False
+            if not isinstance(value, str) or (key == "raw" and status < 400):
+                continue
+            match = RATE_LIMIT_MESSAGE.match(value.strip())
+            if match:
+                if not re.search(r"quota|daily limit|额度|配额", match.group(), re.I):
+                    return "temporary"
+                quota = True
+    return "quota" if quota else None
 
 
 def rate_limit(status, payload, response_headers, now, *, fallback_seconds=None):
     objects = _error_objects(payload, status)
-    if status != 429 and not _is_limited(objects, status):
+    kind = _limit_kind(objects, status)
+    if not kind:
         return None
 
     # Check response retry hints before reset timestamps. A stale or malformed
-    # timestamp cannot suppress another usable hint or the daily fallback.
+    # timestamp cannot suppress another usable hint or the fallback.
     hints = [("retry_after", _retry_after(response_headers.get("Retry-After"), now))]
     for obj in objects:
         for key in ("retry_after", "retryAfter"):
@@ -123,6 +136,8 @@ def rate_limit(status, payload, response_headers, now, *, fallback_seconds=None)
         if resume_at is not None and now < resume_at <= MAX_TIMESTAMP:
             return RateLimit(resume_at, source)
 
+    if kind == "temporary" and fallback_seconds is None:
+        fallback_seconds = RETRY_BACKOFF
     if fallback_seconds is not None:
         return RateLimit(now + fallback_seconds, "retry_backoff")
     tomorrow = datetime.fromtimestamp(now, BEIJING) + timedelta(days=1)
@@ -137,6 +152,12 @@ def load_pause(path):
         if type(deadline) in (int, float) and 0 < deadline <= MAX_TIMESTAMP and source in (
             "retry_after", "upstream_reset", "beijing_midnight", "retry_backoff",
         ):
+            # Older releases also used midnight for plain 429s. Only retain a
+            # long wait when the writer explicitly identified quota exhaustion.
+            if source == "beijing_midnight" and saved.get("quota") is not True:
+                limit = RateLimit(min(deadline, time.time() + RETRY_BACKOFF), "retry_backoff")
+                save_pause(path, limit)
+                return limit
             return RateLimit(deadline, source)
     except FileNotFoundError:
         return None
@@ -154,7 +175,10 @@ def save_pause(path, limit):
         else:
             with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as file:
                 temp = Path(file.name)
-                json.dump(limit._asdict(), file)
+                saved = limit._asdict()
+                if limit.source == "beijing_midnight":
+                    saved["quota"] = True
+                json.dump(saved, file)
             temp.replace(path)
             temp = None
     except OSError:

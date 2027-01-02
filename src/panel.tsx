@@ -91,16 +91,16 @@ const badge = (label: string, tone = 'neutral') => `<span class="badge ${tone}">
 
 const resumeLabels = {
   retry_after: '上游 Retry-After', upstream_reset: '上游重置时间',
-  beijing_midnight: '北京时间零点', retry_backoff: '恢复探测失败，稍后重试'
+  beijing_midnight: '服务端恢复时间', retry_backoff: '自动退避'
 }
 
 function accountRow(account: AccountStatus, index: number) {
   const label = `${index === 0 ? '主账号' : `账号 ${index + 1}`} · ${account.prefix ? `${account.prefix}…` : '未提供用户名'}`
   const paused = account.polling === 'paused'
-  const status = paused ? `${account.limited ? '429 / 限流 · ' : ''}暂停轮询`
+  const status = paused ? account.limited ? '限流 · 退避重试中' : '暂停轮询'
     : account.state === 'login' ? '需重新登录' : account.state === 'loading' ? '读取中'
       : account.state !== 'ready' ? '读取失败' : account.polling === 'active' ? '轮询正常 · 未限流' : '轮询状态未知'
-  const recovery = paused ? `<p>下次探测：${time(account.resumeAt)}${account.resumeSource ? ` · ${resumeLabels[account.resumeSource]}` : ''}</p>` : ''
+  const recovery = paused ? `<p>下次重试：${time(account.resumeAt)}${account.resumeSource ? ` · ${resumeLabels[account.resumeSource]}` : ''}</p>` : ''
   const metrics = index && !account.details && account.state === 'ready'
     ? `<small>通过率 ${percent(account.passRate)} · 并发 ${account.concurrency ?? '—'} · 今日 ${account.todayCostUsd === null ? '—' : spendFormat.format(account.todayCostUsd)}</small>` : ''
   return `<div class="card"><div class="row"><b class="account-name">${esc(label)}</b>${badge(status, paused || account.state !== 'ready' ? 'warning' : 'neutral')}</div>

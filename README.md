@@ -88,13 +88,11 @@ agent2api 网关、路由与限流展示已独立为 `121909/agent2api-dashboard
 
 ## 429 与限流保护
 
-独立服务收到上游 429 或明确的限流错误时会停止本轮刷新。暂停期间，
-`GET /api/data` 和 `GET /api/data?refresh=1` 都只返回最近成功的内存快照，并附上 `polling` 状态。
-即使暂无快照，响应也会提供 `polling.state`、`reason`、Unix 秒格式的 `resume_at` 和 `resume_source`。插件按本地时区显示下次探测时间和依据；“429 / 限流”也包括上游明确返回的额度耗尽等限流错误，不代表已确认恢复。
+独立服务收到 HTTP 429 或临时限流信号时会结束本轮采集，并安排自动重试。优先使用有效的 `Retry-After`（秒数或 HTTP 日期），其次使用上游重置时间。两者都不可用时等待 60 秒。重复限流会重新计算下次重试时间。只有非 429 且明确表示额度耗尽的错误在没有提示时才等到北京时间零点。升级时，旧版无法区分原因的零点等待会缩短到最多 60 秒。
 
-服务优先使用上游的 Retry-After，其次使用上游重置时间。没有可用提示时，下一次探测设在北京时间零点。
-即使没有打开面板，服务也会到点探测。再次被限流时会更新恢复时间。到点探测遇到其他故障时会间隔 60 秒再试。
-独立服务保留 `POST /api/data`（`action: retry`），可以提前探测一次主账号。成功后恢复正常刷新。插件的「刷新」只读取 `/api/data`，不会提前探测。
+等待期间，`GET /api/data` 和 `GET /api/data?refresh=1` 返回最近成功的内存快照（如有）。`polling.state=paused` 表示正在等待重试，`reason=rate_limited` 保持兼容。`resume_at` 为下次重试的 Unix 秒时间戳，`resume_source` 分别为 `retry_after`、`upstream_reset`、`retry_backoff` 或明确额度耗尽时的 `beijing_midnight`。即使没有快照也提供这些字段。插件按本地时区显示重试时间。
+
+独立服务即使面板关闭也会按时重试。到点遇到其他故障时仍间隔 60 秒再试。成功后恢复 `active` 和原有刷新周期。独立服务保留 `POST /api/data` 的 `{"action":"retry"}` 主账号手动探测入口。插件的“刷新”只读取 `/api/data`，不会提前探测。
 
 独立服务默认将凭据和暂停时间保存在 `~/.local/share/pirten-dashboard`，可用 `DASH_STATE_DIR` 覆盖。暂停时间可跨服务重启，内存快照则会在重启时清空。
 `GET /api/health` 可查看服务和暂停状态，不会请求上游。现有 Orca 插件仍可读取 `/api/data`。

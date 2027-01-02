@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
@@ -92,10 +93,18 @@ def fetch_json(path: str, token: str, ua: str, *, timeout=15) -> tuple[int, dict
         response = urllib.request.urlopen(upstream_request(path, token, ua), timeout=timeout)
     except urllib.error.HTTPError as error:
         response = error
+    return read_response(response)
+
+
+def read_response(response):
     with response:
         try:
             payload = json.loads(response.read())
         except ValueError:
+            payload = {}
+        except (OSError, HTTPException):
+            if response.code != 429:
+                raise
             payload = {}
         limit = rate_limit(response.code, payload, response.headers, time.time())
         if limit:
@@ -121,8 +130,13 @@ def try_refresh(creds: dict) -> dict | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            raw = json.loads(r.read())
+        try:
+            response = urllib.request.urlopen(req, timeout=20)
+        except urllib.error.HTTPError as error:
+            if error.code != 429:
+                return None
+            response = error
+        _, raw = read_response(response)
         data = raw.get("data") or {}
         if data.get("access_token"):
             creds["auth_token"] = data["access_token"]
@@ -130,6 +144,8 @@ def try_refresh(creds: dict) -> dict | None:
                 creds["refresh_token"] = data["refresh_token"]
             write_creds(creds)
             return creds
+    except UpstreamRateLimited:
+        raise
     except Exception:
         return None
     return None
