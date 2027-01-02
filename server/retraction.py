@@ -63,12 +63,15 @@ def submit(request, private_value):
 
 
 class Retractions:
-    def __init__(self):
-        self.links = WorkerLinks()
+    def __init__(self, links_path=None):
+        self.links = WorkerLinks(links_path)
         self.next_attempt = 0
         self._clear_actions()
 
     def clear(self):
+        # Keep the prior lifecycle rule. Before a quality snapshot exists,
+        # polling failures do not invalidate a registration waiting for its
+        # first capture.
         if self.quality is not None:
             self.links.reset()
         self._clear_actions()
@@ -82,7 +85,8 @@ class Retractions:
         rows = raw.get("retractable")
         same_account = credentials == self.credentials
         previous = {item: key for key, item in self.records.items()} if same_account else {}
-        if self.quality is not None and (not same_account or not isinstance(rows, list)):
+        if (self.quality is not None and (not same_account or not isinstance(rows, list))) \
+                or (self.credentials is not None and not same_account):
             self.links.reset()
         self._clear_actions()
         if not isinstance(rows, list):

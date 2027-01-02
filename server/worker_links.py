@@ -3,8 +3,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
 import math
+import os
+from pathlib import Path
 import re
+import shutil
 from threading import Lock
+import tempfile
+import sys
 import time
 import uuid
 
@@ -68,18 +73,187 @@ class Dispatch:
 class WorkerLinks:
     """All mutation and both directions of the match share a single lock."""
 
-    def __init__(self):
+    STATE_VERSION = 1
+
+    def __init__(self, path=None):
         self.lock = Lock()
         self.dispatches = {}
         # Evidence is independent of row order, verdict, deadline and action IDs.
         self.rows = {}
         self.blocked_through = 0
+        self.path = Path(path) if path is not None else None
+        self._invalid_state = False
+        if self.path is not None:
+            self._load()
+
+    @staticmethod
+    def _pair(value):
+        if (type(value) is not list or len(value) != 2
+                or any(type(number) is not int or not 0 < number <= 100_000 for number in value)):
+            return None
+        return tuple(value)
+
+    @staticmethod
+    def _timestamp(value):
+        return type(value) is int and -10**15 <= value <= 10**15
+
+    def _warn(self, message):
+        # State is local and contains no credentials. Keep malformed files in
+        # place so an operator can inspect or recover them after a restart.
+        try:
+            print(f"Pirten worker-links state ignored: {message}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _decode_state(self, state):
+        if type(state) is not dict or set(state) != {"version", "dispatches", "rows", "blocked_through"}:
+            raise ValueError("invalid schema")
+        if state["version"] != self.STATE_VERSION or type(state["dispatches"]) is not list:
+            raise ValueError("unsupported version")
+        if type(state["rows"]) is not list or len(state["dispatches"]) > MAX_DISPATCHES:
+            raise ValueError("invalid collections")
+        if len(state["rows"]) > MAX_ROWS or not self._timestamp(state["blocked_through"]):
+            raise ValueError("invalid limits")
+
+        dispatches = {}
+        for item in state["dispatches"]:
+            if type(item) is not dict or set(item) != {"worker_id", "dispatch_id", "dispatched_at_ms",
+                                                        "expected", "ref", "bound", "status", "basis"}:
+                raise ValueError("invalid dispatch")
+            worker = item["worker_id"]
+            key = item["dispatch_id"]
+            if (type(worker) is not str or not WORKER.fullmatch(worker)
+                    or type(key) is not str or not DISPATCH.fullmatch(key)
+                    or not self._timestamp(item["dispatched_at_ms"])
+                    or type(item["ref"]) is not str or not re.fullmatch(r"[0-9a-f]{12}", item["ref"])
+                    or item["status"] not in ("pending", "inferred")
+                    or type(item["basis"]) is not str
+                    or key in dispatches):
+                raise ValueError("invalid dispatch fields")
+            expected = item["expected"]
+            if expected is not None:
+                expected = self._pair(expected)
+                if expected is None:
+                    raise ValueError("invalid expected turns")
+            bound = item["bound"]
+            if bound is not None:
+                if (type(bound) is not list or len(bound) != 2 or not self._timestamp(bound[0])
+                        or self._pair(bound[1]) is None):
+                    raise ValueError("invalid binding")
+                bound = (bound[0], self._pair(bound[1]))
+            dispatches[key] = Dispatch(worker, item["dispatched_at_ms"], expected, item["ref"], bound)
+
+        rows = {}
+        for item in state["rows"]:
+            if type(item) is not dict or set(item) != {"stamp", "pair", "count"}:
+                raise ValueError("invalid evidence")
+            stamp = item["stamp"]
+            pair = item["pair"]
+            if not self._timestamp(stamp):
+                raise ValueError("invalid evidence timestamp")
+            if pair is not None:
+                pair = self._pair(pair)
+                if pair is None:
+                    raise ValueError("invalid evidence turns")
+            count = item["count"]
+            if type(count) is not int or not 0 < count <= 100_000 or (stamp, pair) in rows:
+                raise ValueError("invalid evidence count")
+            rows[stamp, pair] = count
+        return dispatches, rows, state["blocked_through"]
+
+    def _load(self):
+        try:
+            if self.path.parent.is_symlink() or self.path.is_symlink() or not self.path.is_file():
+                return
+            if self.path.stat().st_size > 1_048_576:
+                raise ValueError("state file too large")
+            state = json.loads(self.path.read_text(encoding="utf-8"))
+            dispatches, rows, blocked = self._decode_state(state)
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError,
+                json.JSONDecodeError) as error:
+            self._invalid_state = True
+            self._warn(str(error) or "invalid file")
+            return
+        self.dispatches = dispatches
+        self.rows = rows
+        self.blocked_through = blocked
+        try:
+            if self.path.parent != Path("."):
+                os.chmod(self.path.parent, 0o700)
+            os.chmod(self.path, 0o600)
+        except OSError as error:
+            self._warn(f"could not tighten state permissions: {error}")
+        # Expire stale records during startup. Do not rewrite a file that was
+        # rejected above, since the original remains useful for diagnosis.
+        with self.lock:
+            if self._expire(now_ms()):
+                self._persist()
+
+    def _state(self):
+        results = self._results()
+        return {
+            "version": self.STATE_VERSION,
+            "dispatches": [
+                {"worker_id": entry.worker, "dispatch_id": key, "dispatched_at_ms": entry.start,
+                 "expected": list(entry.expected) if entry.expected else None,
+                 "ref": entry.ref,
+                 "bound": [entry.bound[0], list(entry.bound[1])] if entry.bound else None,
+                 "status": results[key]["status"], "basis": results[key]["basis"]}
+                for key, entry in self.dispatches.items()
+            ],
+            "rows": [
+                {"stamp": stamp, "pair": list(pair) if pair else None, "count": count}
+                for (stamp, pair), count in self.rows.items()
+            ],
+            "blocked_through": self.blocked_through,
+        }
+
+    def _persist(self):
+        if self.path is None:
+            return
+        temporary = None
+        try:
+            parent = self.path.parent
+            if parent.is_symlink():
+                raise OSError("state directory is a symlink")
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # A relative test path can have ``.`` as its parent. Never change
+            # the repository working directory's permissions as a side effect.
+            if parent != Path("."):
+                os.chmod(parent, 0o700)
+            if self._invalid_state and self.path.exists() and not self.path.is_symlink():
+                # Keep the rejected bytes for diagnosis before replacing the
+                # live path with the first valid state written after startup.
+                backup = parent / f"{self.path.name}.corrupt"
+                shutil.copyfile(self.path, backup)
+                os.chmod(backup, 0o600)
+                self._warn(f"preserved rejected state as {backup.name}")
+                self._invalid_state = False
+            with tempfile.NamedTemporaryFile(dir=parent, mode="w", encoding="utf-8",
+                                             prefix=f".{self.path.name}.", suffix=".tmp",
+                                             delete=False) as output:
+                temporary = Path(output.name)
+                os.fchmod(output.fileno(), 0o600)
+                json.dump(self._state(), output, separators=(",", ":"), ensure_ascii=True)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.path)
+            os.chmod(self.path, 0o600)
+        except (OSError, ValueError, TypeError) as error:
+            self._warn(f"could not save state: {error}")
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def reset(self):
         with self.lock:
             self.dispatches.clear()
             self.rows.clear()
             self.blocked_through = 0
+            self._persist()
 
     def _needed(self, stamp, now):
         # Keep a short buffer for registrations racing the collector. Older
@@ -91,21 +265,25 @@ class WorkerLinks:
         )
 
     def _expire(self, now):
+        changed = False
         cutoff = now - LIFETIME_MS
         for key, entry in list(self.dispatches.items()):
             if entry.start <= cutoff:
                 # Expiring a competitor must never upgrade another dispatch.
                 self.blocked_through = max(self.blocked_through, entry.start + WINDOW_MS)
                 del self.dispatches[key]
+                changed = True
         for key in list(self.rows):
             if key[0] <= cutoff or not self._needed(key[0], now):
                 del self.rows[key]
+                changed = True
+        return changed
 
     def observe(self, rows):
         """Called only on fresh captures, including captures before registration."""
         with self.lock:
             now = now_ms()
-            self._expire(now)
+            changed = self._expire(now)
             sample = Counter()
             for row in rows:
                 stamp = stamp_ms(row)
@@ -118,13 +296,19 @@ class WorkerLinks:
                 stamp, pair = key
                 if pair and (stamp, None) not in sample and self.rows.get((stamp, None)) == 1:
                     del self.rows[stamp, None]
+                    changed = True
+                previous = self.rows.get(key)
                 self.rows[key] = max(count, self.rows.get(key, 0))
+                changed |= previous != self.rows[key]
             if len(self.rows) > MAX_ROWS:
                 # Do not infer uniqueness from a truncated history.
                 oldest = sorted(self.rows, key=lambda k: k[0])[:-MAX_ROWS]
                 self.blocked_through = max(self.blocked_through, oldest[-1][0])
                 for key in oldest:
                     del self.rows[key]
+                changed = True
+            if changed:
+                self._persist()
 
     def _results(self):
         candidates = defaultdict(list)
@@ -181,7 +365,9 @@ class WorkerLinks:
         worker = data["worker_id"]
         with self.lock:
             now = now_ms()
-            self._expire(now)
+            changed = self._expire(now)
+            if changed:
+                self._persist()
             if path == LOOKUP:
                 if set(data) != {"worker_id"}:
                     raise ValueError
@@ -221,6 +407,7 @@ class WorkerLinks:
                 entry.bound = evidence
                 if not entry.expected:
                     entry.expected = evidence[1]
+                self._persist()
                 return 200, self._results()[key]
 
             if path != REGISTER or set(data) not in (BASE_FIELDS, BASE_FIELDS | TURN_FIELDS):
@@ -243,12 +430,14 @@ class WorkerLinks:
                 if len(self.dispatches) >= MAX_DISPATCHES:
                     return 429, {"error": "capacity"}
                 self.dispatches[key] = Dispatch(worker, start, expected, uuid.uuid4().hex[:12])
+            self._persist()
             return 200, self._results()[key]
 
     def annotate(self, rows):
         """Only decorate the caller's local copy of the public rows."""
         with self.lock:
-            self._expire(now_ms())
+            if self._expire(now_ms()):
+                self._persist()
             matches = {(r["recorded_at_ms"], (r["user_turns"], r["assistant_turns"])): r["ref"]
                        for r in self._results().values() if r["status"] == "inferred"}
             if matches:

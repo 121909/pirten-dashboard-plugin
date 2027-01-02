@@ -159,6 +159,47 @@ class LinkTests(unittest.TestCase):
         self.links.request(REGISTER, other)
         self.assertEqual(self.results(self.a), [])
 
+    def test_registration_and_binding_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker-links.json"
+            first = WorkerLinks(path)
+            first.request(REGISTER, self.a)
+            first.observe([row(self.now - 10)])
+            binding = {"worker_id": self.a["worker_id"], "dispatch_id": self.a["dispatch_id"],
+                       "recorded_at_ms": self.now - 10, "user_turns": 1, "assistant_turns": 2}
+            code, result = first.request(BIND, binding)
+            self.assertEqual((code, result["status"], result["basis"]),
+                             (200, "inferred", "explicit_binding"))
+
+            second = WorkerLinks(path)
+            code, restored = second.request(LOOKUP, lookup(self.a))
+            self.assertEqual((code, restored["links"]), (200, [result]))
+            decorated = [row(self.now - 10)]
+            second.annotate(decorated)
+            self.assertEqual(decorated[0]["worker_ref"], result["ref"])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(Path(directory).stat().st_mode & 0o777, 0o700)
+
+    def test_corrupt_state_is_ignored_without_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker-links.json"
+            path.write_text("not-json", encoding="utf-8")
+            links = WorkerLinks(path)
+            self.assertEqual(links.request(LOOKUP, lookup(self.a)), (200, {"links": []}))
+            self.assertEqual(path.read_text(encoding="utf-8"), "not-json")
+            links.request(REGISTER, self.a)
+            self.assertEqual(path.read_text(encoding="utf-8")[0], "{")
+            self.assertTrue((path.parent / "worker-links.json.corrupt").is_file())
+
+    def test_expiration_during_restart_is_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker-links.json"
+            WorkerLinks(path).request(REGISTER, self.a)
+            self.now += LIFETIME_MS + 1
+            restored = WorkerLinks(path)
+            self.assertEqual(restored.request(LOOKUP, lookup(self.a)), (200, {"links": []}))
+            self.assertEqual(restored.dispatches, {})
+
     def test_explicit_bind_resolves_multiple_temporal_candidates(self):
         self.links.request(REGISTER, self.a)
         target = row(self.now - 10)

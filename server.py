@@ -149,6 +149,7 @@ def username_prefix(value):
 class AccountMonitor:
     def __init__(self, directory):
         self.path = directory / CRED_FILE.name
+        links_path = directory / "worker-links.json" if directory == STATE_DIR else None
         # Stable across reloads and insertions, without exposing slot names or login data.
         self.slot_id = hashlib.sha256(os.fsencode(directory.name)).hexdigest()[:24]
         self.pause_path = directory / PAUSE_FILE.name
@@ -156,7 +157,7 @@ class AccountMonitor:
         self.changed = threading.Condition()
         self.probe_generation = 0
         self.cache = {"ts": 0.0, "data": None}
-        self.actions = Retractions()
+        self.actions = Retractions(links_path)
         self.prefix = None
         if self.pause:
             try:
@@ -313,6 +314,9 @@ class AccountMonitor:
     def save_credentials(self, creds, candidates):
         with self.changed:
             self.actions.clear()
+            # A new primary account invalidates links restored before the
+            # first post-restart quality snapshot was available.
+            self.actions.links.reset()
             if self.pause:
                 write_creds(creds, self.path)
                 self.next_profile_check = 0

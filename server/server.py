@@ -29,6 +29,7 @@ from retraction import Retractions, local_request, read_action, retract_response
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
 HOST = (os.environ.get("DASH_HOST") or "127.0.0.1") if WORKER_KEY else os.environ.get("DASH_HOST", "127.0.0.1")
 PORT = int(os.environ.get("DASH_PORT", "8765"))
+STATE_DIR = Path(os.environ.get("DASH_STATE_DIR") or Path.home() / ".local/share/pirten-dashboard")
 CRED_FILE = BASE / "credentials.json"
 ORIGIN = "https://free.pirten.com"
 DEFAULT_UA = (
@@ -39,7 +40,7 @@ DEFAULT_UA = (
 _managed_creds = json.loads(os.environ.pop("DASH_CREDENTIALS", "null")) if WORKER_KEY else None
 _managed_creds_changed = False
 _request_lock = threading.Lock()
-_actions = Retractions()
+_actions = Retractions(STATE_DIR / "worker-links.json")
 _pause = None
 
 
@@ -219,6 +220,7 @@ def save_token(token: str, ua: str, refresh: str) -> dict:
         creds["refresh_token"] = refresh
     write_creds(creds)
     _actions.clear()
+    _actions.links.reset()
     _cache.update(ts=0.0, data=None)
     return {"ok": True} if WORKER_KEY else get_data(force=True)
 
