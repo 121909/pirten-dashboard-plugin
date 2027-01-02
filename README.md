@@ -107,6 +107,8 @@ python3 -m unittest discover -s server
 2. 看板在日常采集主账号的 `quality.retractable` 时自动复核。登记与查询都只访问进程内存，不触发刷新或上游写操作。采集先到也可以匹配。
 3. 需要核对时调用 `POST /api/worker-links/lookup`，只传 `worker_id`。响应的 `links` 数组包含该 worker 各次登记的最新结果。空数组表示没有留存的登记，不能据此判断任务结果。
 
+当一个登记的时间窗内有多个会话行时，时间推断会保持 `pending`，不会把最近一行当作猜测结果。协调者若能从本次 worker 的会话记录确认看板行，可在看板已采集该行后调用 `POST /api/worker-links/bind` 显式绑定。请求包含 `worker_id`、已登记的 `dispatch_id`、目标行的 `recorded_at_ms`，也可同时提供 `user_turns` 与 `assistant_turns`。服务要求时间戳和轮次在当前采集证据中唯一，重复绑定幂等，更换目标、目标不存在或目标重复返回 409。绑定成功后 `lookup` 返回 `status: "inferred"`、`basis: "explicit_binding"`，并且主账号的会话操作行带有相同的 `worker_ref`。绑定会保留该证据，避免并发登记再次占用同一行。
+
 | 登记字段 | 格式与用途 |
 | --- | --- |
 | `worker_id` | 必填，`orca_session_id:` 加小写、带连字符的 UUID |
@@ -118,7 +120,7 @@ python3 -m unittest discover -s server
 
 每项结果包含随机短码 `ref`、`dispatched_at_ms`、`status` 和 `basis`。本机主账号的「会话操作」用“推定关联 · 短码”标注对应行，界面不显示 worker ID 或派单 ID。短码只用于核对，不能执行会话操作。
 
-- `inferred` 表示投递后 30 分钟内，录制时间及双方正整数轮次完整，且登记和候选行双向唯一。结果附带 `recorded_at_ms`、`user_turns`、`assistant_turns`。`time_window` 仅按时间窗筛选，`time_and_turns` 还要求两侧计数与登记一致。两种都属于推定，没有共同的会话标识可供确证。
+- `inferred` 表示投递后 30 分钟内，录制时间及双方正整数轮次完整，且登记和候选行双向唯一。结果附带 `recorded_at_ms`、`user_turns`、`assistant_turns`。`time_window` 仅按时间窗筛选，`time_and_turns` 还要求两侧计数与登记一致。显式绑定成功时 `basis` 为 `explicit_binding`。时间推断属于推定，没有共同的会话标识可供确证。
 - `pending` 表示待核验。`no_candidate` 表示暂无满足时间和已知计数的行，`missing_turns` 表示缺轮次，`ambiguous` 表示存在多候选、重复行或并发竞争，`incomplete_history` 表示留存或容量限制使证据不足。后续采集、补交轮次和并发登记都可能改变结果，已有推定也可能退回待核验。不要把这些状态当作派单成功、网站判定或终态验收的依据。
 
 数据不落盘。未登记的录制证据只缓存 120 秒。每个主账号进程最多保留 256 次登记和 512 项时间与轮次证据，登记从投递起存活 6 小时，每次访问和采集清理过期项。重启、切换主账号或已建立的会话操作状态失效清空时，映射可能提前消失。回环限制不区分同机进程，请只在可信本机使用。

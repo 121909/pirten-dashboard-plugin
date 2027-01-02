@@ -16,7 +16,7 @@ import uuid
 
 from account import public_snapshot
 from retraction import Retractions
-from worker_links import LATE_MS, LIFETIME_MS, LOOKUP, REGISTER, WINDOW_MS, WorkerLinks
+from worker_links import BIND, LATE_MS, LIFETIME_MS, LOOKUP, REGISTER, WINDOW_MS, WorkerLinks
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,6 +159,45 @@ class LinkTests(unittest.TestCase):
         self.links.request(REGISTER, other)
         self.assertEqual(self.results(self.a), [])
 
+    def test_explicit_bind_resolves_multiple_temporal_candidates(self):
+        self.links.request(REGISTER, self.a)
+        target = row(self.now - 10)
+        distractor = row(self.now - 20, 2, 3)
+        self.links.observe([target, distractor])
+        self.assertEqual(self.results(self.a)[0]["basis"], "ambiguous")
+        data = {"worker_id": self.a["worker_id"], "dispatch_id": self.a["dispatch_id"],
+                "recorded_at_ms": self.now - 10, "user_turns": 1, "assistant_turns": 2}
+        code, result = self.links.request(BIND, data)
+        self.assertEqual((code, result["status"], result["basis"]),
+                         (200, "inferred", "explicit_binding"))
+        self.assertEqual(self.links.request(BIND, data), (200, result))
+        rows = [target, distractor]
+        self.links.annotate(rows)
+        self.assertEqual(rows[0]["worker_ref"], result["ref"])
+        self.assertNotIn("worker_ref", rows[1])
+        self.now += WINDOW_MS + 1
+        self.assertEqual(self.results(self.a)[0]["status"], "inferred")
+
+    def test_explicit_bind_reserves_row_from_concurrent_worker(self):
+        self.links.request(REGISTER, self.a)
+        b = registration(self.now - 1000)
+        self.links.request(REGISTER, b)
+        self.links.observe([row(self.now - 10)])
+        bind = {"worker_id": self.a["worker_id"], "dispatch_id": self.a["dispatch_id"],
+                "recorded_at_ms": self.now - 10}
+        code, result = self.links.request(BIND, bind)
+        self.assertEqual((code, result["status"]), (200, "inferred"))
+        self.assertEqual(self.results(b)[0]["basis"], "no_candidate")
+
+    def test_explicit_bind_rejects_missing_or_duplicate_evidence(self):
+        self.links.request(REGISTER, self.a)
+        missing = {"worker_id": self.a["worker_id"], "dispatch_id": self.a["dispatch_id"],
+                   "recorded_at_ms": self.now - 10}
+        self.assertEqual(self.links.request(BIND, missing)[0], 409)
+        self.links.observe([row(self.now - 10), row(self.now - 10)])
+        self.assertEqual(self.links.request(BIND, missing),
+                         (409, {"error": "binding_candidate_ambiguous"}))
+
     def test_private_copy_and_account_reset(self):
         actions = Retractions()
         actions.links.request(REGISTER, self.a)
@@ -236,6 +275,24 @@ def dashboard(path, quality, *, remote=False):
 
 
 class ServiceTests(unittest.TestCase):
+    def test_bind_route_returns_explicit_link_and_decorates_row(self):
+        for path in (ROOT / "server.py", ROOT / "server" / "server.py"):
+            stamp = int(time.time() * 1000) - 100
+            data = registration(stamp - 100)
+            quality = {"summary": {}, "retractable": [row(stamp)]}
+            binding = {"worker_id": data["worker_id"], "dispatch_id": data["dispatch_id"],
+                       "recorded_at_ms": stamp, "user_turns": 1, "assistant_turns": 2}
+            with dashboard(path, quality) as (call, calls):
+                self.assertEqual(call(REGISTER, data)[0], 200)
+                self.assertEqual(call("/api/data?refresh=1")[0], 200)
+                code, link = call(BIND, binding)
+                self.assertEqual((code, link["status"], link["basis"]),
+                                 (200, "inferred", "explicit_binding"))
+                code, result = call(LOOKUP, {"worker_id": data["worker_id"]})
+                self.assertEqual((code, result["links"][0]), (200, link))
+                code, snapshot = call("/api/data")
+                self.assertEqual(snapshot["quality"]["retractable"][0]["worker_ref"], link["ref"])
+
     def test_windows_loopback_is_read_only(self):
         for path in (ROOT / "server.py", ROOT / "server" / "server.py"):
             with dashboard(path, {}) as (call, calls), patch("retraction.sys.platform", "win32"):
@@ -259,7 +316,7 @@ class ServiceTests(unittest.TestCase):
                 data = registration(stamp - 100)
                 quality = {"summary": {}, "retractable": [row(stamp)]}
                 with dashboard(path, quality) as (call, calls):
-                    for endpoint in (REGISTER, LOOKUP):
+                    for endpoint in (REGISTER, LOOKUP, BIND):
                         for fields in ({"Host": "example.invalid"}, {"Origin": "null"},
                                        {"X-Forwarded-For": "127.0.0.1"}, {"Via": "proxy"},
                                        {"Sec-Fetch-Site": "same-origin"}):

@@ -13,7 +13,12 @@ from polling_pause import normalize_timestamp
 
 REGISTER = "/api/worker-links/register"
 LOOKUP = "/api/worker-links/lookup"
+BIND = "/api/worker-links/bind"
 WINDOW_MS = 30 * 60_000
+# Keep a short pre-dispatch buffer because a dashboard row is recorded when a
+# session finishes, while the worker can already have started before the
+# coordinator receives the dispatch acknowledgement.
+EARLY_MS = 2 * 60_000
 LATE_MS = 2 * 60_000
 LIFETIME_MS = 6 * 60 * 60_000
 MAX_DISPATCHES = 256
@@ -54,11 +59,11 @@ class Dispatch:
     start: int
     expected: tuple | None
     ref: str
+    bound: tuple | None = None
 
     def accepts(self, stamp, pair):
         return (self.start <= stamp <= self.start + WINDOW_MS
                 and (not self.expected or not pair or self.expected == pair))
-
 
 class WorkerLinks:
     """All mutation and both directions of the match share a single lock."""
@@ -80,7 +85,9 @@ class WorkerLinks:
         # Keep a short buffer for registrations racing the collector. Older
         # rows are retained only inside a live dispatch's recording window.
         return stamp >= now - LATE_MS or any(
-            entry.start <= stamp <= entry.start + WINDOW_MS for entry in self.dispatches.values()
+            (entry.bound and entry.bound[0] == stamp)
+            or entry.start - EARLY_MS <= stamp <= entry.start + WINDOW_MS
+            for entry in self.dispatches.values()
         )
 
     def _expire(self, now):
@@ -122,9 +129,15 @@ class WorkerLinks:
     def _results(self):
         candidates = defaultdict(list)
         owners = Counter()
+        reserved = Counter(entry.bound for entry in self.dispatches.values() if entry.bound)
         for key, entry in self.dispatches.items():
+            # An explicit bind is authoritative. It reserves that exact
+            # evidence key so an unrelated temporal inference cannot claim it.
+            if entry.bound:
+                candidates[key] = [entry.bound]
+                continue
             for evidence, count in self.rows.items():
-                if entry.accepts(*evidence):
+                if entry.accepts(*evidence) and not reserved[evidence]:
                     candidates[key].append(evidence)
                     owners[evidence] += count
 
@@ -133,7 +146,21 @@ class WorkerLinks:
             result = results[key] = {"ref": entry.ref, "dispatched_at_ms": entry.start,
                                      "status": "pending", "basis": "no_candidate"}
             possible = candidates[key]
-            if entry.start <= self.blocked_through:
+            if entry.bound:
+                # A bind can arrive just before the next collection. Keep the
+                # association pending until the exact row is observed. Once it
+                # is present, require a single matching evidence item.
+                count = self.rows.get(entry.bound, 0)
+                if count > 1 or reserved[entry.bound] > 1:
+                    result["basis"] = "ambiguous"
+                elif count == 1:
+                    stamp, pair = entry.bound
+                    result.update(status="inferred", recorded_at_ms=stamp,
+                                  user_turns=pair[0], assistant_turns=pair[1],
+                                  basis="explicit_binding")
+                else:
+                    result["basis"] = "binding_pending"
+            elif entry.start <= self.blocked_through:
                 result["basis"] = "incomplete_history"
             elif len(possible) > 1 or (possible and owners[possible[0]] > 1):
                 result["basis"] = "ambiguous"
@@ -161,6 +188,40 @@ class WorkerLinks:
                 results = self._results()
                 return 200, {"links": [results[key] for key, entry in self.dispatches.items()
                                       if entry.worker == worker]}
+
+            if path == BIND:
+                allowed = (BASE_FIELDS - {"dispatched_at_ms"}) | {"recorded_at_ms"}
+                with_turns = allowed | TURN_FIELDS
+                if set(data) not in (allowed, with_turns):
+                    raise ValueError
+                key, stamp = data["dispatch_id"], data["recorded_at_ms"]
+                expected = turns(data)
+                if (type(key) is not str or not DISPATCH.fullmatch(key)
+                        or type(stamp) is not int
+                        or ("user_turns" in data and expected is None)):
+                    raise ValueError
+                entry = self.dispatches.get(key)
+                if not entry or entry.worker != worker:
+                    return 409, {"error": "dispatch_not_found"}
+                if not now - LIFETIME_MS <= stamp <= now + WINDOW_MS:
+                    raise ValueError
+                matches = [(evidence, count) for evidence, count in self.rows.items()
+                           if evidence[0] == stamp and (expected is None or evidence[1] == expected)]
+                if len(matches) != 1 or matches[0][1] != 1:
+                    return 409, {"error": "binding_candidate_ambiguous" if matches else
+                                 "binding_candidate_missing"}
+                evidence = matches[0][0]
+                if entry.bound and entry.bound != evidence:
+                    return 409, {"error": "binding_conflict"}
+                if entry.expected and evidence[1] != entry.expected:
+                    return 409, {"error": "binding_conflict"}
+                for other in self.dispatches.values():
+                    if other is not entry and other.bound == evidence:
+                        return 409, {"error": "binding_conflict"}
+                entry.bound = evidence
+                if not entry.expected:
+                    entry.expected = evidence[1]
+                return 200, self._results()[key]
 
             if path != REGISTER or set(data) not in (BASE_FIELDS, BASE_FIELDS | TURN_FIELDS):
                 raise ValueError
@@ -206,7 +267,7 @@ def unique_object(pairs):
 
 def handle_links(handler, links, local_request):
     """Dedicated POST routes. Never fall through to a refresh or action."""
-    if handler.path not in (REGISTER, LOOKUP):
+    if handler.path not in (REGISTER, LOOKUP, BIND):
         return False
     handler.close_connection = True
     fields = handler.headers
