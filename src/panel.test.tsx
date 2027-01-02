@@ -62,7 +62,7 @@ test('shows today’s spending and session actions, preserving collapse on refre
 
 test('keeps import after session actions and bounds the session list', async () => {
   const actionId = 'b'.repeat(32)
-  const primary = { ...snapshotFixture.recent[0], actionId, deadline: Date.now() + 60_000 }
+  const primary = { workerRef: 'a1b2c3d4e5f6', ...snapshotFixture.recent[0], actionId, deadline: Date.now() + 60_000 }
   const snapshot: DashboardSnapshot = {
     ...snapshotFixture,
     localActions: true,
@@ -77,6 +77,7 @@ test('keeps import after session actions and bounds the session list', async () 
     assert.ok(records.compareDocumentPosition(importAccount) & 4)
     assert.equal(view.document.querySelectorAll('.session-scroll').length, 1)
     assert.match(view.tree(), /\.session-scroll \{max-height:280px;overflow:auto/)
+    assert.match(view.tree(), /推定关联 · a1b2c3d4e5f6/)
     assert.equal(view.find({ text: '原因统计' }), null)
     assert.ok(view.find({ text: '撤回' }))
   } finally {

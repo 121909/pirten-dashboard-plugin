@@ -704,3 +704,17 @@ test('reports only fixed import errors and never retries uncertain writes', asyn
     await worker.deactivate()
   }
 })
+
+test('keeps only well-formed, local, primary inferred links in session actions', () => {
+  const ref = 'a1b2c3d4e5f6'
+  const quality = { summary: {}, retractable: [{ worker_ref: ref }, { worker_ref: 'bad-value' }] }
+  const data = { ok: true, retraction_local: true, quality }
+  const snapshot = toSnapshot(data, true)
+  assert.equal(snapshot?.recent[0].workerRef, ref)
+  assert.equal(snapshot?.recent[1].workerRef, undefined)
+  assert.equal(toSnapshot(data, false)?.recent[0].workerRef, undefined)
+  assert.equal(toSnapshot({ ...data, retraction_local: false }, true)?.recent[0].workerRef, undefined)
+  assert.equal(toSnapshot({ ...data, polling: { state: 'paused' } }, true)?.recent[0].workerRef, undefined)
+  const legacy = { ...data, quality: { summary: {}, recent: quality.retractable } }
+  assert.equal(toSnapshot(legacy, true)?.recent[0].workerRef, undefined)
+})

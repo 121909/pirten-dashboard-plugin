@@ -139,6 +139,7 @@ function record(entry: RecentRecord, actionable: boolean) {
     <p>用户 ${entry.userTurns ?? '—'} 轮 · 助手 ${entry.assistantTurns ?? '—'} 轮</p>
     ${reason ? `<p>${entry.verdict === 'covered' ? '不计入原因：' : ''}<span>${esc(reason)}</span></p>` : ''}
     ${entry.reasonHint ? `<small>${esc(entry.reasonHint)}</small>` : ''}
+    ${actionable && entry.workerRef ? `<small class="worker-link">推定关联 · ${esc(entry.workerRef)}</small>` : ""}
     <div class="muted session-times">本步录制：${time(entry.recordedAt)}<br>结算：${time(entry.judgedAt)}<br>冷静期截止：${time(entry.deadline)}</div>
     ${actionable && entry.actionId ? `<div class="retract"><button>撤回</button><div hidden>
       <p class="warning">确认撤回这条会话？此操作不可恢复，已通过或判定中的会话会计为未通过。</p>

@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 from http.client import HTTPException
 
+from worker_links import WorkerLinks
 from polling_pause import UpstreamRateLimited, normalize_timestamp, rate_limit
 
 
@@ -63,20 +64,30 @@ def submit(request, private_value):
 
 class Retractions:
     def __init__(self):
+        self.links = WorkerLinks()
         self.next_attempt = 0
-        self.clear()
+        self._clear_actions()
 
     def clear(self):
+        if self.quality is not None:
+            self.links.reset()
+        self._clear_actions()
+
+    def _clear_actions(self):
         self.quality = None
         self.credentials = None
         self.records = {}
 
     def update(self, raw, public, credentials):
         rows = raw.get("retractable")
-        previous = {item: key for key, item in self.records.items()} if credentials == self.credentials else {}
-        self.clear()
+        same_account = credentials == self.credentials
+        previous = {item: key for key, item in self.records.items()} if same_account else {}
+        if self.quality is not None and (not same_account or not isinstance(rows, list)):
+            self.links.reset()
+        self._clear_actions()
         if not isinstance(rows, list):
             return
+        self.links.observe(public.get("retractable", []))
         self.quality = public
         self.credentials = credentials.copy()
         self.valid_until = time.time() + 90
@@ -104,6 +115,7 @@ class Retractions:
         for key, (index, deadline, _, _) in self.records.items():
             if time.time() < deadline:
                 rows[index] = {**rows[index], "action_id": key}
+        self.links.annotate(rows)
         return {**payload, "retraction_local": True, "quality": {**self.quality, "retractable": rows}}
 
     def execute(self, data, read_credentials, make_request, default_ua):

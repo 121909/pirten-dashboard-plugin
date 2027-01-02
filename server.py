@@ -27,6 +27,7 @@ sys.path.insert(0, str(BASE / "server"))
 from account_import import allowed_source, new_slot, read_account
 from account import as_dict, fetch_today_cost, public_snapshot
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
+from worker_links import handle_links
 from retraction import Retractions, local_request, read_action, retract_response
 
 HOST = os.environ.get("DASH_HOST", "0.0.0.0")
@@ -441,6 +442,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(201 if added else 409, {"ok": added})
 
     def do_POST(self):
+        if handle_links(self, primary.actions.links, local_request):
+            return
         if self.path == "/api/accounts/import":
             return self.import_account()
         data = None

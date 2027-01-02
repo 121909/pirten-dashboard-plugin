@@ -68,6 +68,8 @@ function recentRecord(value: unknown, local: boolean): RecentRecord[] {
     judgedAt: timestamp(record.judged_at),
     recordedAt: timestamp(record.recorded_at),
     deadline,
+    ...(local && typeof record.worker_ref === "string" && /^[a-f0-9]{12}$/.test(record.worker_ref)
+      ? { workerRef: record.worker_ref } : {}),
     ...(local && deadline && deadline > Date.now() && typeof actionId === 'string' && /^[a-f0-9]{32}$/.test(actionId)
       ? { actionId } : {})
   }]

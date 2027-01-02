@@ -23,6 +23,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 from account import fetch_today_cost, public_snapshot
 from polling_pause import UpstreamRateLimited, rate_limit
+from worker_links import handle_links
 from retraction import Retractions, local_request, read_action, retract_response
 
 WORKER_KEY = os.environ.pop("DASH_WORKER_KEY", "")
@@ -258,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
         return payload
 
     def do_POST(self):
+        if handle_links(self, _actions.links, local_request):
+            return
         if self.path not in ("/api/token", "/api/data"):
             self._json(404, {"ok": False})
             return

@@ -8,6 +8,7 @@ export type RecentRecord = {
   judgedAt: number | null
   recordedAt: number | null
   deadline: number | null
+  workerRef?: string
   actionId?: string
 }
 
