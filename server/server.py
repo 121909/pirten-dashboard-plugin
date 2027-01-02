@@ -23,6 +23,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 from account import fetch_today_cost, public_snapshot
 from polling_pause import UpstreamRateLimited, rate_limit
+from turn_alerts import TurnAlertNotifier, notification_rows
 from worker_links import handle_links
 from retraction import Retractions, local_request, read_action, retract_response
 
@@ -41,6 +42,7 @@ _managed_creds = json.loads(os.environ.pop("DASH_CREDENTIALS", "null")) if WORKE
 _managed_creds_changed = False
 _request_lock = threading.Lock()
 _actions = Retractions(STATE_DIR / "worker-links.json")
+_turn_alerts = TurnAlertNotifier(STATE_DIR)
 _pause = None
 
 
@@ -187,6 +189,7 @@ def fetch_snapshot(force: bool) -> dict:
     payload = {"ok": True, "cached": False, "fetched_at": now, **public_snapshot(q, s)}
     payload["today_cost_usd"] = fetch_today_cost(fetch_json, token, ua)
     _actions.update(q, payload["quality"], creds)
+    _turn_alerts.notify(notification_rows(q), "primary", _actions.links)
     _cache.update(ts=now, data=payload)
     return payload
 

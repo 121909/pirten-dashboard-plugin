@@ -27,6 +27,7 @@ sys.path.insert(0, str(BASE / "server"))
 from account_import import allowed_source, new_slot, read_account
 from account import as_dict, fetch_today_cost, public_snapshot
 from polling_pause import RateLimit, UpstreamRateLimited, load_pause, rate_limit, save_pause
+from turn_alerts import TurnAlertNotifier, notification_rows
 from worker_links import handle_links
 from retraction import Retractions, local_request, read_action, retract_response
 
@@ -40,6 +41,7 @@ DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/156.0.8078.159 Electron/45.8.2 Safari/537.36"
 )
+TURN_ALERTS = TurnAlertNotifier(STATE_DIR)
 
 
 def read_creds(path=CRED_FILE) -> dict:
@@ -308,6 +310,9 @@ class AccountMonitor:
         payload["fetched_at"] = now
         if self is primary:
             self.actions.update(q, payload["quality"], creds)
+            # Notification delivery is queued by TurnAlertNotifier and never
+            # holds the account refresh lock while the webhook is in flight.
+            TURN_ALERTS.notify(notification_rows(q), "primary", self.actions.links)
         self.cache.update(ts=now, data=payload)
         return payload
 

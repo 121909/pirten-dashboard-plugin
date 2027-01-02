@@ -446,6 +446,34 @@ class WorkerLinks:
                     if ref:
                         rows[index] = {**row, "worker_ref": ref}
 
+    def metadata(self, rows):
+        """Return local link metadata for fresh rows without mutating them.
+
+        The dashboard API intentionally exposes only ``worker_ref`` on local
+        rows. Notifications additionally need the dispatch ID, so this method
+        keeps that association inside the server and returns it only to the
+        notifier.
+        """
+        if not isinstance(rows, list):
+            return {}
+        with self.lock:
+            if self._expire(now_ms()):
+                self._persist()
+            matches = {}
+            results = self._results()
+            for key, entry in self.dispatches.items():
+                result = results.get(key)
+                if result and result.get("status") == "inferred":
+                    matches[(result["recorded_at_ms"],
+                             (result["user_turns"], result["assistant_turns"]))] = {
+                        "worker_ref": result["ref"], "dispatch_id": key,
+                    }
+            return {
+                index: matches[(stamp_ms(row), turns(row))]
+                for index, row in enumerate(rows)
+                if isinstance(row, dict) and (stamp_ms(row), turns(row)) in matches
+            }
+
 
 def unique_object(pairs):
     result = dict(pairs)

@@ -2,11 +2,28 @@
 
 在 Orca 右侧栏查看 Pirten 质量快照。面板显示通过率、目标线和维持线、判定数量、并发档位、今日消费、暂停状态和会话操作。
 
-## v0.4.20
+## v0.4.21
 
 协调者可先登记派单，看板随后用主账号的录制时间和轮次自动匹配会话。只有看板本机回环访问时才显示“推定关联”短码，Windows 继续只读。登记、查询和匹配规则见[协调者登记与「会话操作」](#协调者登记与会话操作)。独立服务升级时请一并部署新增的 `server/worker_links.py`。
 
-使用独立看板时请指定版本安装 `121909/pirten-dashboard-plugin@v0.4.20`。另一个分支的 `v0.5.0` 采用直连模式。
+### 助手轮数临近阈值告警
+
+看板在主账号采集到新会话时检查 `assistant_turns`。默认 65（含）至 75（不含）发送 `near_sweet_entry`，达到 120 发送 `near_limit`。阈值可以通过 `DASH_NOTIFY_SWEET_ENTRY_NEAR`、`DASH_NOTIFY_SWEET_ENTRY_THRESHOLD`、`DASH_NOTIFY_LIMIT_NEAR` 和 `DASH_NOTIFY_LIMIT_THRESHOLD` 调整，默认值分别为 65、75、120、130。
+
+看板运行时从 `DASH_NOTIFY_WEBHOOK_FILE` 指定的文件读取 webhook 地址，默认是 `~/.local/share/pirten-dashboard/notify-webhook.url`。文件须为可读的单行 HTTP(S) 地址，文件缺失、为空或内容无效时静默跳过。告警在后台线程中以 JSON POST 发送，超时不超过 4 秒，失败只记录通用错误，不影响采集和接口响应。
+
+相同主账号、录制时间和阈值只发送一次。已发送事件的 SHA-256 摘要保存在状态目录的 `notify-alerts.json`（可用 `DASH_NOTIFY_STATE_FILE` 覆盖），保留 8 天并使用 0600 权限，重启后仍能抑制重复告警。状态文件不保存 URL、凭据、会话内容或 `action_id`。
+
+告警示例（敏感地址已省略）
+
+```json
+{"kind":"near_sweet_entry","threshold":75,"assistant_turns":66,"user_turns":20,
+ "recorded_at":"2027-01-02T12:00:00Z","account_id":"primary",
+ "worker_ref":"0123abcdef45","dispatch_id":"ctx_0123abcdef45",
+ "message":"助手轮数 66，临近黄金区间 75–130 入口，请尽快收尾"}
+```
+
+使用独立看板时请指定版本安装 `121909/pirten-dashboard-plugin@v0.4.21`。另一个分支的 `v0.5.0` 采用直连模式。
 
 面板新增「导入账号」入口，支持粘贴账号 JSON 或上传文件。面板已移除「原因统计」，独立服务已取消网页版看板。升级会保留已保存的看板地址和原有质量、消费、并发区块。默认从 `http://172.19.0.2:8765` 读取 `/api/data`。
 
